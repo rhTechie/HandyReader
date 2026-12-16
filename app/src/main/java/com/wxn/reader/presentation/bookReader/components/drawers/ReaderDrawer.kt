@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,6 +39,7 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -165,7 +167,11 @@ fun ReaderDrawer(
                     ) { index ->
                         when (index) {
                             0 -> {
-                                ChaptersPager(viewModel, onChapterSelect)
+                                ChaptersPager(
+                                    viewModel = viewModel,
+                                    isOpen = isOpen,
+                                    onChapterSelect = onChapterSelect,
+                                )
                             }
 
                             1 -> {
@@ -294,13 +300,29 @@ fun NotesPager(
 @Composable
 fun ChaptersPager(
     viewModel: MainReadViewModel,
+    isOpen: Boolean,
     onChapterSelect: (BookChapter) -> Unit,
 ) {
 
     val tableOfContents by viewModel.showOutChapters.collectAsStateWithLifecycle()
     val curChapterIndex by viewModel.curChapterIndex.collectAsStateWithLifecycle()
+    val listState = rememberLazyListState()
+
+    // 打开目录时按当前阅读章索引定位；showOutChapters 过滤了空名章节，
+    // 列表下标与 chapterIndex 不一致，由 ChapterListPositionPolicy 反查
+    LaunchedEffect(isOpen, tableOfContents, curChapterIndex) {
+        if (!isOpen) return@LaunchedEffect
+        val targetIndex = ChapterListPositionPolicy.resolveScrollToIndex(
+            visibleChapterIndexes = tableOfContents.map { it.chapterIndex },
+            currentChapterIndex = curChapterIndex,
+        )
+        if (targetIndex >= 0) {
+            listState.scrollToItem(targetIndex)
+        }
+    }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .padding(12.dp),

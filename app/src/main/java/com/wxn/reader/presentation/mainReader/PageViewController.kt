@@ -105,6 +105,10 @@ class PageViewController @OptIn(UnstableApi::class)
     @kotlin.concurrent.Volatile
     var pendingAnchorId: String? = null
 
+    /** 跳转加载完成后落盘的标记 */
+    @Volatile
+    private var pendingSaveOnLoad: Boolean = false
+
     var searchedLocators: List<Locator> = emptyList()
 
     //    var isLocalBook = true
@@ -296,6 +300,7 @@ class PageViewController @OptIn(UnstableApi::class)
         durChapterIndex = 0
         isScroll = false
         isInitFinish = false
+        clearPendingJumpState()
 
         this.book = book
         // F1 修订：字段提前到 try 之前赋值，确保 catch 块能安全触发回调（避免静默失效导致永久 spinner）
@@ -370,6 +375,7 @@ class PageViewController @OptIn(UnstableApi::class)
 
     override fun changeChapter(newChapterIndex: Int, newProgress: Double): Boolean {
         Logger.i("PageViewController::changeChapter:newChapterIndex=$newChapterIndex, newProgress=$newProgress")
+        clearPendingJumpState()
         if (durChapterIndex != newChapterIndex) {
             durChapterIndex = newChapterIndex
             durPageIndex = 0
@@ -384,6 +390,8 @@ class PageViewController @OptIn(UnstableApi::class)
             Logger.i("PageViewController::changeChapter:set targetProgress:$newProgress")
             targetProgress = newProgress
         }
+        // 加载完成后落盘
+        pendingSaveOnLoad = true
         navigationLoadingListener?.onNavigationLoadingStart(newChapterIndex, immediate = false)
         loadContent(true)
         return true
@@ -391,6 +399,7 @@ class PageViewController @OptIn(UnstableApi::class)
 
     override fun changeChapterAndPage(newChapterIndex: Int, locator: Locator?) {
         Logger.i("PageViewController::changeChapterAndPage:newChapterIndex=$newChapterIndex,locator=$locator")
+        clearPendingJumpState()
         if (durChapterIndex != newChapterIndex) {
             Logger.i("PageViewController::changeChapterAndPage:change Chapter to $newChapterIndex, curChapterIndex=$durChapterIndex")
             navigationLoadingListener?.onNavigationLoadingStart(newChapterIndex, immediate = false)
@@ -398,6 +407,7 @@ class PageViewController @OptIn(UnstableApi::class)
             durPageIndex = 0
 
             targetLocator = locator
+            pendingSaveOnLoad = true
             loadContent(true)
         } else {
             if (locator != null) {
@@ -418,11 +428,13 @@ class PageViewController @OptIn(UnstableApi::class)
      */
     fun changeChapterWithAnchor(newChapterIndex: Int, anchorId: String) {
         Logger.i("PageViewController::changeChapterWithAnchor:newChapterIndex=$newChapterIndex, anchorId=$anchorId")
+        clearPendingJumpState()
         if (durChapterIndex != newChapterIndex) {
             durChapterIndex = newChapterIndex
             durPageIndex = 0
         }
         pendingAnchorId = anchorId
+        pendingSaveOnLoad = true
         navigationLoadingListener?.onNavigationLoadingStart(newChapterIndex, immediate = false)
         loadContent(true)
     }
@@ -599,18 +611,21 @@ class PageViewController @OptIn(UnstableApi::class)
     override fun setPageIndex(index: Int) {
         Logger.i("PageViewController::setPageIndex:index=$index")
         durPageIndex = index
+        // 不清 pendingSaveOnLoad，让跨章加载在途时完成落盘修正
+        targetProgress = -1.0
         saveRead()
         clickListener?.onPageChange()
     }
 
     internal fun saveRead() {
         val curBook = book ?: return
-        scope.launchIO {
-            val lastTime = System.currentTimeMillis()
-            val lastChapterIndex = durChapterIndex
-            val lastPageInChapter = durPageIndex
-            val lastProgress = (progression * 100.0).toFloat()
+        // 调用时快照，避免 launchIO 执行前被改写
+        val lastTime = System.currentTimeMillis()
+        val lastChapterIndex = durChapterIndex
+        val lastPageInChapter = durPageIndex
+        val lastProgress = (progression * 100.0).toFloat()
 
+        scope.launchIO {
             updateProgressFieldsUseCase(
                 bookId = curBook.id,
                 lastOpened = lastTime,
@@ -621,6 +636,14 @@ class PageViewController @OptIn(UnstableApi::class)
 
             Logger.d("PageViewController::saveRead::lastOpened=${lastTime},lastChapterIndex=${lastChapterIndex},lastPageInChapter=${lastPageInChapter},lastProgress=${lastProgress}")
         }
+    }
+
+    /** 清理瞬态跳转目标 */
+    private fun clearPendingJumpState() {
+        targetProgress = -1.0
+        targetLocator = null
+        pendingAnchorId = null
+        pendingSaveOnLoad = false
     }
 
     override fun upMsg(msg: String?) {
@@ -901,6 +924,7 @@ class PageViewController @OptIn(UnstableApi::class)
             if (chapterIndex !in 0 until chapterSize) {
                 if (chapterIndex == durChapterIndex) {
                     navigationLoadingListener?.onNavigationLoadingError(chapterIndex)
+                    clearPendingJumpState()
                 }
                 return@withContext null
             }
@@ -918,6 +942,7 @@ class PageViewController @OptIn(UnstableApi::class)
                 Logger.e("PageViewController::chapter not found, index=$chapterIndex, bookId=$bookId")
                 if (chapterIndex == durChapterIndex) {
                     navigationLoadingListener?.onNavigationLoadingError(chapterIndex)
+                    clearPendingJumpState()
                 }
                 if (isInitFinish) {
                     onInitChapterLoadListener?.invoke(false)
@@ -1046,9 +1071,9 @@ class PageViewController @OptIn(UnstableApi::class)
                                 durPageIndex = pageIndex
                             }
                             Logger.d("PageViewController::pageIndex =${pageIndex}, durPageIndex=$durPageIndex, wordCount=${curTextChapter?.wordCount},totalWordCount=${curTextChapter?.totalWordCount}")
-                            targetProgress = -1.0
-                            needOnPageChange = true
                         }
+                        targetProgress = -1.0
+                        needOnPageChange = true
 
                         val pendingAnchor = pendingAnchorId
                         pendingAnchorId = null
@@ -1078,6 +1103,12 @@ class PageViewController @OptIn(UnstableApi::class)
                                 Logger.d("PageViewController:: to targetPageIndex =${targetPageIndex}, ")
                             }
                             targetLocator = null
+                        }
+
+                        // 跳转加载完成，落盘
+                        if (pendingSaveOnLoad) {
+                            pendingSaveOnLoad = false
+                            saveRead()
                         }
 
                         if (upContent) {
@@ -1121,6 +1152,7 @@ class PageViewController @OptIn(UnstableApi::class)
                 pendingAnchorId = null
                 if (chapterIndex == durChapterIndex) {
                     navigationLoadingListener?.onNavigationLoadingError(chapterIndex)
+                    clearPendingJumpState()
                 }
                 return@withContext null
             }
@@ -1163,6 +1195,7 @@ class PageViewController @OptIn(UnstableApi::class)
         }
 
         val curBook = book ?: return false
+        clearPendingJumpState()
         durPageIndex = 0
         durChapterIndex++
         prevTextChapter = curTextChapter
@@ -1180,6 +1213,11 @@ class PageViewController @OptIn(UnstableApi::class)
         } else {
             callBack?.upContent()
         }
+        // 末章时预加载越界无回调，补发 onPageChange 同步索引
+        if (curTextChapter != null && durChapterIndex == chapterSize - 1) {
+            Logger.d("PageViewController::moveToNextChapter:last chapter reached, onPageChange::${durChapterIndex}")
+            clickListener?.onPageChange()
+        }
         scope.launchIO {
             Logger.d("PageViewController::moveToNextChapter:, durChapterIndex=${durChapterIndex + 1}")
             loadChapter(durChapterIndex.plus(1), upContent, false)
@@ -1195,6 +1233,7 @@ class PageViewController @OptIn(UnstableApi::class)
             return false
         }
         val curBook = book ?: return false
+        clearPendingJumpState()
 
         durPageIndex = if (toLast) {
             prevTextChapter?.lastIndex ?: 0
@@ -1216,6 +1255,11 @@ class PageViewController @OptIn(UnstableApi::class)
             }
         } else if (upContent) {
             callBack?.upContent()
+        }
+        // 第0章时预加载越界无回调，补发 onPageChange 同步索引
+        if (curTextChapter != null && durChapterIndex == 0) {
+            Logger.d("PageViewController::moveToPrevChapter:first chapter reached, onPageChange::${durChapterIndex}")
+            clickListener?.onPageChange()
         }
 
         scope.launchIO {
@@ -1574,6 +1618,8 @@ class PageViewController @OptIn(UnstableApi::class)
             Logger.i("PageViewController:clear() data skipped - caller (token=$ownerToken) is not the current owner (token=${currentOwnerToken.get()})")
             return
         }
+        // owner 校验后清理，避免旧 owner 迟到回调清掉新 pending
+        clearPendingJumpState()
         // 清理图片内存缓存（纯内存操作，主线程同步执行）
         // 放在 launchIO 之前，确保内存先于文件操作释放
         ImageProvider.clearCache()
@@ -1644,6 +1690,12 @@ class PageViewController @OptIn(UnstableApi::class)
         newProgress: Double
     ): Boolean {
         Logger.i("PageViewController::changeChapterAndPage:newChapterIndex=$newChapterIndex,newPageIndex=$newPageIndex,newProgress=$newProgress")
+        // 有跳转在途时不清瞬态目标，避免跳转落盘失效
+        if (!pendingSaveOnLoad) {
+            targetProgress = -1.0
+            targetLocator = null
+            pendingAnchorId = null
+        }
         if (durChapterIndex != newChapterIndex) {
             durChapterIndex = newChapterIndex
         }
