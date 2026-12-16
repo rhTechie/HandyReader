@@ -72,3 +72,9 @@ config/
 
 # 根目录本地运行数据目录（书签/缓存/封面等）；锚定到根，避免误伤 app/config/（开源许可页 native 组件登记）
 /config/
+
+# 本地分析/记忆记录（仅本机使用，不提交）
+/.deepseek/
+/.workbuddy/
+# 本地构建时拉取的 SheenBidi 源码（由 CI/脚本获取，不提交）
+/bookread/src/main/cpp/SheenBidi/

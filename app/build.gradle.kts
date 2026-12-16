@@ -95,6 +95,9 @@ android {
     buildTypes {
         release {
             buildConfigField("String", "RELEASE_DATE", "\"${SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(Date())}\"")
+            // fork 本地构建用 .local 后缀，使包名变为 com.wxn.reader.local，
+            // 可与源仓库正式包(com.wxn.reader)共存安装，互不覆盖。
+            applicationIdSuffix = ".local"
 
             isMinifyEnabled = true
             isShrinkResources = true
