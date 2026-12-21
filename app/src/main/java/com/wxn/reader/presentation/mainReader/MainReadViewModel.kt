@@ -1576,8 +1576,9 @@ class MainReadViewModel @Inject constructor(
                 !it.chapterName.isEmpty()
             }
 
+            pageController.awaitProgressWrite()
             if (fetchBook(bookId)) {
-                var newBook = _book.value ?: return@launchIO
+                val newBook = _book.value?.copy() ?: return@launchIO
 
                 val cover = newBook.coverImage
                 if (_displayCover.value.isNullOrEmpty() && !cover.isNullOrEmpty()) {
@@ -1621,8 +1622,24 @@ class MainReadViewModel @Inject constructor(
                         _uiState.value = BookReaderUiState.Error(context.getString(R.string.chapter_load_failed))
                     }
                 }
+                val updatedChapters = try {
+                    pageController.prepareChapterProgress(newBook, allChapters.sortedBy { it.chapterIndex })
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logger.e("MainReadViewModel: chapter progress preparation failed", e)
+                    null
+                }
+                if (updatedChapters != null) {
+                    allChapters.clear()
+                    allChapters.addAll(updatedChapters)
+                    _showOutChapters.value = updatedChapters.filter { it.chapterName.isNotEmpty() }
+                    _book.value = newBook
+                }
+                if (_uiState.value is BookReaderUiState.Error) return@launchIO
+
                 stopAutoReadInternal()   // 切书停止自动阅读（方案 §7.6）
-                pageControllerOwnerToken = pageController.resetBook(newBook) { success ->//重新加载章节数
+                pageControllerOwnerToken = pageController.resetBook(newBook, updatedChapters != null) { success ->
                     initWatchdogJob.cancel()   // ★ 回调到达即撤销看门狗（成功/失败两分支共用入口）
                     if (success) {
                         Logger.d("MainReaderViewModel:bookload: LOAD_SUCCESS @ ${System.currentTimeMillis()}")
@@ -1634,9 +1651,6 @@ class MainReadViewModel @Inject constructor(
                         _enableTts.value = !pageController.currentPage()?.text.isNullOrEmpty()
 
                         _showProgressBar.value = newBook.wordCount > 0L
-                        if (newBook.wordCount == 0L) {
-                            loadChapterWords()
-                        }
                     } else {
                         // P0-2 修复：章节加载失败 → Error（原先无论成败都置 LOAD_CHAPTER_SUCCESS 导致白屏）
                         Logger.e("MainReaderViewModel:bookload: chapter load failed")
@@ -1672,40 +1686,6 @@ class MainReadViewModel @Inject constructor(
         if (_navigationLoading.value.isLoading || pendingLoadingTargetIndex >= 0) return
         if (_readerPreferences.value.volumeKeyPageTurning) {
             pageController.animToNext()
-        }
-    }
-
-    private fun loadChapterWords() {
-        viewModelScope.launchIO {
-            try {
-                delay(1500)
-                pageController.calcChaptersWords()
-                // 同步 wordCount 到 _book.value（防止被 onPageChange 的 copy() 覆盖）
-                val totalWordCount = pageController.curTextChapter?.totalWordCount ?: 0L
-                if (totalWordCount > 0L) {
-                    _book.value?.let { currentBook ->
-                        if (currentBook.wordCount != totalWordCount) {
-                            _book.value = currentBook.copy(wordCount = totalWordCount)
-                        }
-                        // 刷新 allChapters：calcChaptersWords 已将 wordCount + chapterProgress 写入 DB
-                        val updated = getChaptersByBookIdUserCase.invoke(currentBook.id).firstOrNull().orEmpty()
-                        if (updated.isNotEmpty()) {
-                            allChapters.clear()
-                            allChapters.addAll(updated)
-                        }
-                    }
-                    _showProgressBar.value = true
-                    _readProgression.value = pageController.progression
-                }
-            } finally {
-                // 兜底：calcChaptersWords 后 totalWordCount 仍为 0（纯图片书/空书），
-                // 从 DB 读取最新 progression 作为显示值
-                if (pageController.curTextChapter?.totalWordCount ?: 0L == 0L) {
-                    val bookId = _book.value?.id ?: return@launchIO
-                    val freshBook = getBookByIdUseCase(bookId) ?: return@launchIO
-                    _readProgression.value = (freshBook.progress / 100.0).coerceIn(0.0, 1.0)
-                }
-            }
         }
     }
 

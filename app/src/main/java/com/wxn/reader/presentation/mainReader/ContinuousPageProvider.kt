@@ -430,9 +430,8 @@ class ContinuousPageProvider(
      * 快速路径：章节已在缓存中（由 preload 提前加载）→ 同步更新状态，无竞态
      * 慢速路径：章节不在缓存中（preload 失败/未执行）→ 异步加载，取消正在进行的 preload
      *
-     * 不调用 onPageChange() — 由 observer 统一处理
      */
-    fun loadChaptersForScroll(theChapterIndex: Int) {
+    fun loadChaptersForScroll(theChapterIndex: Int, pageIndex: Int) {
         Logger.i("ContinuousPageProvider::loadChaptersForScroll:theChapterIndex=$theChapterIndex")
         val chapterSize = pageController.chapterSize
         if (theChapterIndex !in 0..<chapterSize) {
@@ -448,7 +447,7 @@ class ContinuousPageProvider(
             cancelOutdatedPreloads(theChapterIndex)
             scrollLoadJob?.cancel()
             scrollLoadJob = null
-            applyChapterTransition(theChapterIndex, cached)
+            applyChapterTransition(theChapterIndex, cached, pageIndex)
             return
         }
 
@@ -468,7 +467,7 @@ class ContinuousPageProvider(
                     assignToSlot = false
                 )?.let { targetChapter ->
                     ensureActive()  // ← 如果 Job 已取消，抛出 CancellationException
-                    applyChapterTransition(theChapterIndex, targetChapter)
+                    applyChapterTransition(theChapterIndex, targetChapter, pageIndex)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -484,12 +483,14 @@ class ContinuousPageProvider(
      * 应用章节切换：更新阅读位置、迁移槽位、刷新页面列表
      * 由 loadChaptersForScroll 在加载成功后调用（快速路径同步调用，慢速路径在 IO 线程调用）
      */
-    private fun applyChapterTransition(theChapterIndex: Int, chapter: TextChapter) {
+    private fun applyChapterTransition(theChapterIndex: Int, chapter: TextChapter, pageIndex: Int) {
+        if (pageController.isPositionLoading || pageController.isBatchLoading || hasPendingJump()) return
         val lastCurrentChapter = pageController.curTextChapter
         val currentIdx = pageController.durChapterIndex
         val compare = theChapterIndex - currentIdx
         if (compare != 0) {
             pageController.durChapterIndex = theChapterIndex
+            pageController.durPageIndex = pageIndex.coerceIn(0, chapter.lastIndex.coerceAtLeast(0))
             pageController.curTextChapter = chapter
             if (compare == 1) {
                 pageController.prevTextChapter = lastCurrentChapter
@@ -935,6 +936,7 @@ class ContinuousPageProvider(
         val targetGlobalIndex =
             findGlobalPageIndex(pageController.durChapterIndex, pageController.durPageIndex)
         if (targetGlobalIndex != currentScrollGlobalIndex) {
+            scrollLoadJob?.cancel()
             pendingJumpTarget.set(Pair(pageController.durChapterIndex, pageController.durPageIndex))
         }
 

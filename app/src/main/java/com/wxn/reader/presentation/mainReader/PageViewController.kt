@@ -5,6 +5,7 @@ import android.graphics.RectF
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import com.wxn.base.bean.Book
+import com.wxn.base.bean.BookChapter
 import com.wxn.base.bean.Bookmark
 import com.wxn.base.bean.Locator
 import com.wxn.base.bean.ReaderText
@@ -45,10 +46,10 @@ import com.wxn.base.bean.TtsPlaybackStatus
 import com.wxn.base.ext.statusBarHeight
 import com.wxn.bookread.data.model.textIndexAt
 import com.wxn.bookread.ext.getPageIndexFromLocator
-import com.wxn.bookread.ext.orZero
 import com.wxn.reader.presentation.mainReader.helpers.JumpHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
@@ -58,7 +59,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlin.math.roundToInt
 
 
 @Singleton
@@ -108,6 +108,9 @@ class PageViewController @OptIn(UnstableApi::class)
     /** 跳转加载完成后落盘的标记 */
     @Volatile
     private var pendingSaveOnLoad: Boolean = false
+
+    internal val isPositionLoading: Boolean
+        get() = pendingSaveOnLoad || curTextChapter?.position != durChapterIndex
 
     var searchedLocators: List<Locator> = emptyList()
 
@@ -199,25 +202,13 @@ class PageViewController @OptIn(UnstableApi::class)
     private var screenTimeOut: Long = 0
 
     val progression: Double
-        get() {
-            var retVal = curTextChapter?.chapterProgress?.toDouble() ?: 0.0
-            curTextChapter?.let { textChapter ->
-                val chapterPercent = if (textChapter.totalWordCount > 0) {
-                    textChapter.wordCount.toDouble() / textChapter.totalWordCount.toDouble()
-                } else {
-                    0.0
-                }
-                val pageSize = textChapter.pageSize
-                if (pageSize > 0) {
-                    retVal += chapterPercent * (durPageIndex.toDouble() / pageSize.toDouble())
-                }
-                Logger.d(
-                    "PageViewController::progression::totalWordCount=${textChapter.totalWordCount},wordCount=${textChapter.wordCount}," +
-                            "pageSize=${pageSize},durPageIndex=${durPageIndex}, retVal=${retVal}"
-                )
-            }
-            return retVal
-        }
+        get() = curTextChapter?.let { progressionAt(it, durPageIndex) } ?: 0.0
+
+    private fun progressionAt(chapter: TextChapter, pageIndex: Int): Double =
+        pageProgress(
+            chapter.chapterProgress, chapter.wordCount + chapter.picCount,
+            chapter.totalWordCount, pageIndex, chapter.pageSize,
+        )
 
     /***
      * 初始章节加载成功/失败回调
@@ -225,69 +216,26 @@ class PageViewController @OptIn(UnstableApi::class)
     @Volatile
     private var onInitChapterLoadListener: ((Boolean) -> Unit)? = null
 
-    @Volatile
-    var isCalcChapterWords: Boolean = false
-
-    /****
-     * 计算每一章节的字数，已经进度，便于计算用户阅读进度
-     */
-    suspend fun calcChaptersWords() {
-        val curBook = book ?: return
-        isCalcChapterWords = true
-        val start = System.currentTimeMillis()
-        val chapterIndexWords: ArrayList<Triple<Int, Int, Int>> = arrayListOf()
-        val wordCountTriple = BookHelper.loadWordCount(context, curBook, textParser)
-        var totalWordCount = 0
-        val lastOne = wordCountTriple.lastOrNull()
-        if (lastOne != null && lastOne.first == -1) {
-            totalWordCount = lastOne.second
+    suspend fun prepareChapterProgress(book: Book, chapters: List<BookChapter>): List<BookChapter>? {
+        if (chapters.isEmpty() || hasChapterProgress(chapters, book.wordCount)) return null
+        val counts = BookHelper.loadWordCount(context, book, textParser)
+        val updated = buildChapterProgress(chapters, counts) ?: return null
+        for (chapter in updated) {
+            updateChapterWordCountUserCase(
+                book.id, chapter.chapterIndex, chapter.wordCount, chapter.picCount, chapter.chapterProgress,
+            )
         }
-        Logger.d("PageViewController::calcChaptersWords:totalWordCount=$totalWordCount")
-        var progressWordCount = 0L
-        if (totalWordCount > 0) {
-            chapterIndexWords.addAll(wordCountTriple)
-            chapterIndexWords.removeLastOrNull()    //移除最后一条记录总数的条目
-            curBook.wordCount = totalWordCount.toLong()
-            for (item in chapterIndexWords) {
-                val progress = progressWordCount.toFloat() / totalWordCount
-                val wordCount = item.second
-                val picCount = item.third
-                val count = wordCount + picCount
-                val chapterIndex = item.first - 1
-                updateChapterWordCountUserCase.invoke(
-                    curBook.id,
-                    chapterIndex,
-                    wordCount.toLong(),
-                    picCount.toLong(),
-                    progress
-                )
-                progressWordCount += count
-
-                //更新当前加载了的章节的信息
-                if (curTextChapter?.position == chapterIndex) {
-                    curTextChapter?.wordCount = wordCount.toLong()
-                    curTextChapter?.picCount = picCount.toLong()
-                    curTextChapter?.chapterProgress = progress
-                    curTextChapter?.totalWordCount = totalWordCount.toLong()
-                } else if (prevTextChapter?.position == chapterIndex) {
-                    prevTextChapter?.wordCount = wordCount.toLong()
-                    prevTextChapter?.picCount = picCount.toLong()
-                    prevTextChapter?.chapterProgress = progress
-                    prevTextChapter?.totalWordCount = totalWordCount.toLong()
-                } else if (nextTextChapter?.position == chapterIndex) {
-                    nextTextChapter?.wordCount = wordCount.toLong()
-                    nextTextChapter?.picCount = picCount.toLong()
-                    nextTextChapter?.chapterProgress = progress
-                    nextTextChapter?.totalWordCount = totalWordCount.toLong()
-                }
-            }
-            updateWordCountUseCase(curBook.id, curBook.wordCount)
-        }
-        isCalcChapterWords = false
-        Logger.d("PageViewController::calcChapterWords:totalWordCount=${totalWordCount}, spend=${System.currentTimeMillis() - start}")
+        val totalCount = updated.sumOf { it.count }
+        updateWordCountUseCase(book.id, totalCount)
+        book.wordCount = totalCount
+        return updated
     }
 
-    suspend fun resetBook(book: Book, initChapterLoadListener: ((Boolean) -> Unit)): Long {
+    suspend fun resetBook(
+        book: Book,
+        saveRestoredProgress: Boolean,
+        initChapterLoadListener: ((Boolean) -> Unit),
+    ): Long {
         val token = ownerTokenGenerator.incrementAndGet()
         currentOwnerToken.set(token)
         contentLoadVersion.set(0)  // 原子操作重置版本锁
@@ -345,6 +293,7 @@ class PageViewController @OptIn(UnstableApi::class)
         this.chapterSize = count
         durChapterIndex = book.scrollIndex
         durPageIndex = book.scrollOffset
+        pendingSaveOnLoad = saveRestoredProgress
         Logger.d("PageViewController::resetBook:chapterSize=$chapterSize, durChapterIndex=$durChapterIndex")
         isInitFinish = true
         Logger.d("PageViewController::resetBook:isInitFinish=$isInitFinish")
@@ -375,21 +324,14 @@ class PageViewController @OptIn(UnstableApi::class)
 
     override fun changeChapter(newChapterIndex: Int, newProgress: Double): Boolean {
         Logger.i("PageViewController::changeChapter:newChapterIndex=$newChapterIndex, newProgress=$newProgress")
+        if (newChapterIndex !in 0 until chapterSize) return false
+        if (newProgress >= 0.0 && (curTextChapter?.totalWordCount ?: 0L) <= 0L) return false
         clearPendingJumpState()
         if (durChapterIndex != newChapterIndex) {
             durChapterIndex = newChapterIndex
             durPageIndex = 0
         }
-        if (newProgress >= 0.0) {
-            val curChapter = curTextChapter ?: return false
-            if (curChapter.totalWordCount == 0L) {
-                Logger.e("PageViewController::changeChapter failed, no word count info")
-                return false
-            }
-
-            Logger.i("PageViewController::changeChapter:set targetProgress:$newProgress")
-            targetProgress = newProgress
-        }
+        targetProgress = newProgress
         // 加载完成后落盘
         pendingSaveOnLoad = true
         navigationLoadingListener?.onNavigationLoadingStart(newChapterIndex, immediate = false)
@@ -610,32 +552,41 @@ class PageViewController @OptIn(UnstableApi::class)
      */
     override fun setPageIndex(index: Int) {
         Logger.i("PageViewController::setPageIndex:index=$index")
+        if (isPositionLoading) return
         durPageIndex = index
-        // 不清 pendingSaveOnLoad，让跨章加载在途时完成落盘修正
-        targetProgress = -1.0
+        if (!pendingSaveOnLoad) targetProgress = -1.0
         saveRead()
         clickListener?.onPageChange()
     }
 
     internal fun saveRead() {
-        val curBook = book ?: return
-        // 调用时快照，避免 launchIO 执行前被改写
-        val lastTime = System.currentTimeMillis()
-        val lastChapterIndex = durChapterIndex
-        val lastPageInChapter = durPageIndex
-        val lastProgress = (progression * 100.0).toFloat()
-
-        scope.launchIO {
-            updateProgressFieldsUseCase(
-                bookId = curBook.id,
-                lastOpened = lastTime,
-                scrollIndex = lastChapterIndex,
-                scrollOffset = lastPageInChapter,
-                progress = lastProgress
-            )
-
-            Logger.d("PageViewController::saveRead::lastOpened=${lastTime},lastChapterIndex=${lastChapterIndex},lastPageInChapter=${lastPageInChapter},lastProgress=${lastProgress}")
+        synchronized(progressWriteLock) {
+            val curBook = book ?: return
+            val lastChapterIndex = durChapterIndex
+            val chapter = curTextChapter?.takeIf { it.position == lastChapterIndex } ?: return
+            val lastPageInChapter = durPageIndex.coerceIn(0, chapter.lastIndex.coerceAtLeast(0))
+            val lastProgress = (progressionAt(chapter, lastPageInChapter) * 100.0).toFloat()
+            val lastTime = System.currentTimeMillis()
+            val previousWrite = progressWriteJob
+            progressWriteJob = scope.launchIO {
+                previousWrite?.join()
+                updateProgressFieldsUseCase(
+                    bookId = curBook.id,
+                    lastOpened = lastTime,
+                    scrollIndex = lastChapterIndex,
+                    scrollOffset = lastPageInChapter,
+                    progress = lastProgress,
+                )
+                Logger.d("PageViewController::saveRead::lastChapterIndex=$lastChapterIndex,lastPageInChapter=$lastPageInChapter,lastProgress=$lastProgress")
+            }
         }
+    }
+
+    private val progressWriteLock = Any()
+    private var progressWriteJob: Job? = null
+
+    internal suspend fun awaitProgressWrite() {
+        synchronized(progressWriteLock) { progressWriteJob }?.join()
     }
 
     /** 清理瞬态跳转目标 */
@@ -1006,14 +957,9 @@ class PageViewController @OptIn(UnstableApi::class)
                 BookHelper.disposeContent(appPreferencesUtil, chapter, readerTexts)
 
             val cssInfoMaps = hashMapOf<Int, TextCssInfo>()
-            var wordCount = 0L
-            var picCount = 0L
             for ((index, content) in supperReaderTexts.withIndex()) {
                 if (content is ReaderText.Text) {
                     cssInfoMaps[index] = content.textCssInfo
-                    wordCount += content.line.length
-                } else if (content is ReaderText.Image) {
-                    picCount++
                 }
             }
 
@@ -1026,54 +972,32 @@ class PageViewController @OptIn(UnstableApi::class)
             textChapter?.annotations = tags
             textChapter?.textCssInfos = cssInfoMaps
             textChapter?.readerTexts = supperReaderTexts
-            textChapter?.wordCount = wordCount
+            textChapter?.wordCount = chapter.wordCount
+            textChapter?.picCount = chapter.picCount
             textChapter?.totalWordCount = curBook.wordCount
             textChapter?.chapterProgress = chapter.chapterProgress
             Logger.d("PageViewController::loadChapter:ch=$chapterIndex, totalWordCount=${curBook.wordCount}, bookWC=${book?.wordCount}")
-
-            if (chapter.wordCount == 0L && chapter.picCount == 0L && (wordCount > 0 || picCount > 0)) {
-                updateChapterWordCountUserCase.invoke(
-                    bookId, chapter.chapterIndex, wordCount, picCount, 0f
-                )
-            }
 
             textChapter?.pages?.forEach { page ->
                 page.bookmarkId = getPageBookmark(page, textChapter, chapterBookmarks)?.id ?: -1
             }
 
             if (assignToSlot) {
-                var needOnPageChange = (targetProgress < 0.0)
+                ensureActive()
+                if (book !== curBook) return@withContext null
 
                 when (chapter.chapterIndex) {
                     durChapterIndex -> {    //加载的是当前章节
                         curTextChapter = textChapter
 
                         //修改切换之后的显示章节的第几页
-                        if (targetProgress >= 0.0 && curBook.wordCount > 0 && targetProgress >= chapter.chapterProgress) {
-                            val inChapterProgress = targetProgress - chapter.chapterProgress
-                            val inChapterPercent = chapter.count.toDouble() / curBook.wordCount.toDouble()
-                            val chapterPageSize = textChapter?.pageSize ?: 0
-
-                            Logger.d("PageViewController::inChapterProgress=${inChapterProgress},inChapterPercent=${inChapterPercent}, pageSize=${chapterPageSize} durPageIndex=$durPageIndex,targetProgress=$targetProgress")
-                            val pageIndex =
-                                try {
-                                    if (inChapterPercent <= 0.0 || chapterPageSize <= 0) {
-                                        Logger.w("PageViewController::invalid inChapterPercent=$inChapterPercent, pageSize=$chapterPageSize, fallback to page 0")
-                                        0
-                                    } else {
-                                        ((inChapterProgress / inChapterPercent) * (chapterPageSize.toDouble().orZero())).roundToInt()
-                                    }
-                                } catch (ex: Exception) {
-                                    Logger.w("PageViewController::pageIndex calculation failed: ${ex.message}, fallback to 0")
-                                    0
-                                }
-                            if (pageIndex in 0 until (textChapter?.pageSize ?: 0)) {
-                                durPageIndex = pageIndex
-                            }
-                            Logger.d("PageViewController::pageIndex =${pageIndex}, durPageIndex=$durPageIndex, wordCount=${curTextChapter?.wordCount},totalWordCount=${curTextChapter?.totalWordCount}")
+                        if (targetProgress >= 0.0 && textChapter != null) {
+                            durPageIndex = pageAtProgress(
+                                targetProgress, chapter.chapterProgress, chapter.count,
+                                curBook.wordCount, textChapter.pageSize,
+                            )
                         }
                         targetProgress = -1.0
-                        needOnPageChange = true
 
                         val pendingAnchor = pendingAnchorId
                         pendingAnchorId = null
@@ -1105,8 +1029,11 @@ class PageViewController @OptIn(UnstableApi::class)
                             targetLocator = null
                         }
 
+                        if (textChapter != null) {
+                            durPageIndex = durPageIndex.coerceIn(0, textChapter.lastIndex.coerceAtLeast(0))
+                        }
                         // 跳转加载完成，落盘
-                        if (pendingSaveOnLoad) {
+                        if (pendingSaveOnLoad && textChapter != null) {
                             pendingSaveOnLoad = false
                             saveRead()
                         }
@@ -1121,6 +1048,7 @@ class PageViewController @OptIn(UnstableApi::class)
                             onInitChapterLoadListener?.invoke(true)
                             onInitChapterLoadListener = null
                         }
+                        clickListener?.onPageChange()
                     }
 
                     durChapterIndex - 1 -> { //加载的是上一章节
@@ -1138,10 +1066,6 @@ class PageViewController @OptIn(UnstableApi::class)
                     }
                 }
 
-                if (needOnPageChange) {
-                    Logger.d("PageViewController::loadContent success onPageChange::${durChapterIndex}")
-                    clickListener?.onPageChange()
-                }
             }
 
             return@withContext textChapter
@@ -1190,11 +1114,11 @@ class PageViewController @OptIn(UnstableApi::class)
     }
 
     override fun moveToNextChapter(upContent: Boolean): Boolean {
-        if (durChapterIndex >= chapterSize - 1) {
+        if (isPositionLoading || durChapterIndex >= chapterSize - 1) {
             return false
         }
 
-        val curBook = book ?: return false
+        if (book == null) return false
         clearPendingJumpState()
         durPageIndex = 0
         durChapterIndex++
@@ -1202,9 +1126,12 @@ class PageViewController @OptIn(UnstableApi::class)
         // nextTextChapter may have been paginated before a later font-size (or other style)
         // change; showing it as-is would flash the old layout at the new size. Treat a
         // style-version mismatch as a cache miss and force a fresh pagination instead.
-        curTextChapter = nextTextChapter?.takeIf { it.styleVersion == ChapterProvider.styleVersion.get() }
+        curTextChapter = nextTextChapter?.takeIf {
+            it.position == durChapterIndex && it.styleVersion == ChapterProvider.styleVersion.get()
+        }
         nextTextChapter = null
         if (curTextChapter == null) {
+            pendingSaveOnLoad = true
             navigationLoadingListener?.onNavigationLoadingStart(durChapterIndex, immediate = true)
             scope.launchIO {
                 Logger.d("PageViewController::moveToNextChapter:when curTextChapter is null, durChapterIndex=$durChapterIndex")
@@ -1213,9 +1140,7 @@ class PageViewController @OptIn(UnstableApi::class)
         } else {
             callBack?.upContent()
         }
-        // 末章时预加载越界无回调，补发 onPageChange 同步索引
-        if (curTextChapter != null && durChapterIndex == chapterSize - 1) {
-            Logger.d("PageViewController::moveToNextChapter:last chapter reached, onPageChange::${durChapterIndex}")
+        if (curTextChapter != null) {
             clickListener?.onPageChange()
         }
         scope.launchIO {
@@ -1229,25 +1154,25 @@ class PageViewController @OptIn(UnstableApi::class)
     }
 
     override fun moveToPrevChapter(upContent: Boolean, toLast: Boolean): Boolean {
-        if (durChapterIndex <= 0) {
+        if (isPositionLoading || durChapterIndex <= 0) {
             return false
         }
-        val curBook = book ?: return false
+        if (book == null) return false
         clearPendingJumpState()
 
-        durPageIndex = if (toLast) {
-            prevTextChapter?.lastIndex ?: 0
-        } else {
-            0
-        }
         durChapterIndex--
 
         nextTextChapter = curTextChapter
         // See moveToNextChapter: prevTextChapter can be similarly stale.
-        curTextChapter = prevTextChapter?.takeIf { it.styleVersion == ChapterProvider.styleVersion.get() }
+        curTextChapter = prevTextChapter?.takeIf {
+            it.position == durChapterIndex && it.styleVersion == ChapterProvider.styleVersion.get()
+        }
+        // 冷加载时页数未知，加载完成后将页索引限制在实际末页。
+        durPageIndex = if (toLast) curTextChapter?.lastIndex ?: Int.MAX_VALUE else 0
         prevTextChapter = null
 
         if (curTextChapter == null) {
+            pendingSaveOnLoad = true
             navigationLoadingListener?.onNavigationLoadingStart(durChapterIndex, immediate = true)
             scope.launchIO {
                 Logger.d("PageViewController::moveToPrevChapter when curTextChapter is null, durChapterIndex=${durChapterIndex}")
@@ -1256,9 +1181,7 @@ class PageViewController @OptIn(UnstableApi::class)
         } else if (upContent) {
             callBack?.upContent()
         }
-        // 第0章时预加载越界无回调，补发 onPageChange 同步索引
-        if (curTextChapter != null && durChapterIndex == 0) {
-            Logger.d("PageViewController::moveToPrevChapter:first chapter reached, onPageChange::${durChapterIndex}")
+        if (curTextChapter != null) {
             clickListener?.onPageChange()
         }
 
@@ -1690,30 +1613,17 @@ class PageViewController @OptIn(UnstableApi::class)
         newProgress: Double
     ): Boolean {
         Logger.i("PageViewController::changeChapterAndPage:newChapterIndex=$newChapterIndex,newPageIndex=$newPageIndex,newProgress=$newProgress")
-        // 有跳转在途时不清瞬态目标，避免跳转落盘失效
-        if (!pendingSaveOnLoad) {
-            targetProgress = -1.0
-            targetLocator = null
-            pendingAnchorId = null
-        }
-        if (durChapterIndex != newChapterIndex) {
-            durChapterIndex = newChapterIndex
-        }
+        if (isPositionLoading) return false
+        if (newProgress >= 0.0 && (curTextChapter?.totalWordCount ?: 0L) <= 0L) return false
 
-        if (durPageIndex != newPageIndex) {
-            durPageIndex = newPageIndex
-        }
-        if (newProgress >= 0.0) {
-            val curChapter = curTextChapter ?: return false
-            if (curChapter.totalWordCount == 0L) {
-                Logger.e("PageViewController::changeChapter failed, no word count info")
-                return false
-            }
-
-            targetProgress = newProgress
-        }
+        clearPendingJumpState()
+        val saveAfterLoad = durChapterIndex != newChapterIndex || newProgress >= 0.0
+        pendingSaveOnLoad = saveAfterLoad
+        durChapterIndex = newChapterIndex
+        durPageIndex = newPageIndex
+        targetProgress = newProgress
         loadContent(true)
-        saveRead()
+        if (!saveAfterLoad) saveRead()
         return true
     }
 

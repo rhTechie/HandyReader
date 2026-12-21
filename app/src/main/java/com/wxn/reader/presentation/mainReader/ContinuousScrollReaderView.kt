@@ -36,7 +36,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -502,10 +501,6 @@ fun ContinuousScrollContent(
     val book by viewModel.book.collectAsStateWithLifecycle()
     val mergedPages by pageProvider.mergedPages.collectAsStateWithLifecycle()
 
-    // 当前可见的章节索引
-    var currentVisibleChapter by remember { mutableIntStateOf(-1) }
-    //当前可见的页面索引
-    var currentVisiblePage by remember { mutableIntStateOf(-1) }
     //初始定位是否已解决（F3）：定位成功或超时放弃才置 true；未解决期间观察者/onDispose
     //禁止把列表可见位置写回 pageController（防把 item 0 反推的章节/页码持久化）
     var initialPositionResolved by remember { mutableStateOf(false) }
@@ -598,7 +593,9 @@ fun ContinuousScrollContent(
         }
             .debounce(100)
             .collect { snapshot ->
-                if (mergedPages.isEmpty()) return@collect
+                if (mergedPages.isEmpty() || snapshot.firstVisibleIndex != lazyListState.firstVisibleItemIndex) {
+                    return@collect
+                }
 
                 val currentPageItem = mergedPages.getOrNull(snapshot.firstVisibleIndex)
                 val newChapterIndex = currentPageItem?.chapterIndex ?: -1
@@ -619,6 +616,11 @@ fun ContinuousScrollContent(
                     return@collect
                 }
 
+                val controller = pageProvider.pageController
+                if (controller.isPositionLoading || controller.isBatchLoading || pageProvider.hasPendingJump()) {
+                    return@collect
+                }
+
                 // 信息条页码槽：滚动模式实时喂数（currentPageItem 为 null 时以 -1/0 清空）
                 viewModel.updateInfoBarPageFromScroll(
                     pageIndex0Based = newPageIndex,
@@ -633,27 +635,18 @@ fun ContinuousScrollContent(
                     val chapterIndexChanged = (newChapterIndex != oldChapterIndex)
                     val pageIndexChanged = (newPageIndex != oldPageIndex)
 
-                    val isBatchLoading = pageProvider.pageController.isBatchLoading
-                    if (chapterIndexChanged && !pageProvider.hasPendingJump() && !isBatchLoading) {
-                        pageProvider.loadChaptersForScroll(newChapterIndex)
+                    if (chapterIndexChanged) {
+                        pageProvider.loadChaptersForScroll(newChapterIndex, newPageIndex)
+                        if (controller.curTextChapter?.position != newChapterIndex) return@collect
                     }
-                    if (!pageProvider.hasPendingJump() && !isBatchLoading) {
-                        pageProvider.pageController.durPageIndex = newPageIndex
-                    }
+                    controller.durPageIndex = newPageIndex
 
-                    val newProgression = if (pageProvider.pageController.curTextChapter != null
-                        && pageProvider.pageController.curTextChapter?.position == newChapterIndex
-                    ) {
-                        pageProvider.pageController.progression
-                    } else {
-                        viewModel.readProgression.value
-                    }
                     viewModel.updateProgressionFromScroll(
-                        newProgression, newChapterIndex, newPageIndex,
+                        controller.progression, newChapterIndex, newPageIndex,
                         currentPageItem?.chapterTitle
                     )
 
-                    if (chapterIndexChanged || pageIndexChanged) {
+                    if (!chapterIndexChanged && pageIndexChanged) {
                         pageProvider.pageController.clickListener?.onPageChange()
                     }
                     val now = System.currentTimeMillis()
@@ -661,8 +654,6 @@ fun ContinuousScrollContent(
                         pageProvider.pageController.saveRead()
                         lastSaveReadTime.set(now)
                     }
-                    currentVisibleChapter = newChapterIndex
-                    currentVisiblePage = newPageIndex
                 }
                 // 预加载评估：不论章节是否变化都执行
                 pageProvider.evaluatePreload(
@@ -677,9 +668,7 @@ fun ContinuousScrollContent(
         onDispose {
             // F3 R2：初始定位未完成时不写回——可见位置不代表真实阅读位置，
             // 防止把 item 0 反推的章节/页码持久化（回归"回到第一章第一页"根因链）
-            if (initialPositionResolved && currentVisibleChapter >= 0) {
-                pageProvider.pageController.durChapterIndex = currentVisibleChapter
-                pageProvider.pageController.durPageIndex = currentVisiblePage
+            if (initialPositionResolved) {
                 pageProvider.pageController.saveRead()
             }
         }
