@@ -86,7 +86,8 @@ data class ReaderPreferences(
     val brightnessSet: Boolean = false,             //用户是否手动设置过亮度
     val columns: Int = 1,                //双列显示开关（全局阅读设置，与 scroll/leftHandedMode 同组，不进 per-book override）
     val autoReadSpeed: Int = AUTO_READ_SPEED_DEFAULT,          //自动阅读速度（字/分钟），1 屏内容所花时间=字数/该值*60 秒
-    // v2 裁决（2026-09-08 仲裁方案 §3.4）：autoReadMode 不再持久化——由 VM 层按（scroll+columns）现算派生
+    /** 自动阅读呈现方式，0=自动滚动，1=覆盖翻页。null 表示尚未选择，入口按当前阅读视图兼容性派生。 */
+    val autoReadMode: Int? = null,
 ) {
     companion object {
         /** 自动阅读速度（字/分钟）范围与默认（2026-09-08 方案 A）。上限对标竞品天花板（Legado 下限 2 秒/屏量级），

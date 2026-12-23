@@ -81,7 +81,7 @@ class ReaderPreferencesUtil @Inject constructor(context: Context) {
         val BRIGHTNESS_SET = booleanPreferencesKey("brightness_set")                         //是否手动设置过亮度
         val COLUMNS = intPreferencesKey("columns")                               //双列显示开关, ==2 即开始
         val AUTO_READ_SPEED = intPreferencesKey("auto_read_speed")                 //自动阅读速度（字/分钟）
-        // v2 裁决（2026-09-08 仲裁方案 §3.4）：AUTO_READ_MODE 键删除，自动阅读模式由 VM 层现算派生不落盘
+        val AUTO_READ_MODE = intPreferencesKey("auto_read_mode")                   //自动阅读呈现方式：0=自动滚动，1=覆盖翻页
 
         // Default values
 //        @OptIn(ExperimentalReadiumApi::class)
@@ -251,6 +251,7 @@ class ReaderPreferencesUtil @Inject constructor(context: Context) {
 
             columns = preferences[COLUMNS] ?: defaultPreferences.columns,
             autoReadSpeed = ReaderPreferences.coerceAutoReadSpeed(preferences[AUTO_READ_SPEED] ?: defaultPreferences.autoReadSpeed),  //读取钳制：防异常存量值越出滑杆范围（方案 A 审查 N2）
+            autoReadMode = preferences[AUTO_READ_MODE]?.takeIf { it == 0 || it == 1 },
         )
     }
 
@@ -388,7 +389,14 @@ class ReaderPreferencesUtil @Inject constructor(context: Context) {
         }
     }
 
-    // v2 裁决（2026-09-08 仲裁方案 §3.4）：updateAutoReadMode 方法删除——模式不落盘，会话内存态由 VM 层维护
+    /** 持久化自动阅读呈现方式。 */
+    suspend fun updateAutoReadMode(mode: Int) {
+        require(mode == 0 || mode == 1) { "Unsupported auto-read mode: $mode" }
+        Logger.d("ReaderPreferencesUtil::updateAutoReadMode[$mode]")
+        dataStore.edit { preferences ->
+            preferences[AUTO_READ_MODE] = mode
+        }
+    }
 
     /**
      * 双列显示开关（全局阅读设置，不进 per-book override）。
@@ -492,6 +500,8 @@ class ReaderPreferencesUtil @Inject constructor(context: Context) {
             preferences[BRIGHTNESS] = newPreferences.brightness
             preferences[BRIGHTNESS_SET] = newPreferences.brightnessSet
             preferences[COLUMNS] = newPreferences.columns
+            newPreferences.autoReadMode?.let { preferences[AUTO_READ_MODE] = it }
+                ?: preferences.remove(AUTO_READ_MODE)
         }
     }
 
@@ -568,6 +578,7 @@ class ReaderPreferencesUtil @Inject constructor(context: Context) {
             // dualColumn 与 scroll 同属 reader 行为组（resetReadUiPreferences 不处理：双列是阅读行为，不是 UI 外观）
             preferences[COLUMNS] = defaultPreferences.columns
             preferences[AUTO_READ_SPEED] = defaultPreferences.autoReadSpeed
+            preferences.remove(AUTO_READ_MODE)
         }
     }
 

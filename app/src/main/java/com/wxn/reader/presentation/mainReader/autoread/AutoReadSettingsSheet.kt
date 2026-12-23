@@ -35,8 +35,7 @@ import kotlin.math.roundToInt
  * 自动阅读设置弹窗（方案 §7.4）：速度滑杆（字/分钟，实时生效）+ 翻页方式切换（双列开启时滚动模式
  * 禁用置灰）+ 关闭自动翻页。打开期间自动阅读保持暂停（由 onAutoReadFabTap 的 pauseByOverlay 保证）。
  *
- * v2（仲裁方案 §3.2/T4）：呈现方式为 VM 会话内存态（[MainReadViewModel.autoReadMode]），不落盘——
- * 进入时由（手动翻页模式+双列）派生初始化，会话内二选一仅改内存，退出随会话消失。
+ * 呈现方式由 VM 提供，用户选择会跨自动阅读会话保留。尚未选择时按手动翻页模式和双列状态初始化。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -48,7 +47,7 @@ fun AutoReadSettingsSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    val autoReadMode by viewModel.autoReadMode.collectAsStateWithLifecycle()   //会话内存态（v2，不落盘）
+    val autoReadMode by viewModel.autoReadMode.collectAsStateWithLifecycle()
     var speed by remember(readerPreferences.autoReadSpeed) {
         mutableFloatStateOf(readerPreferences.autoReadSpeed.toFloat())
     }
@@ -81,7 +80,7 @@ fun AutoReadSettingsSheet(
             )
 
             // 自动阅读呈现方式二选一：自动滚动=连续滚动视图；覆盖翻页=翻页视图+下一页自顶部向下覆盖。
-            // 双列开启时"自动滚动"置灰（与连续滚动互斥，R-B）。选中态读 VM 会话内存态
+            // 双列开启时"自动滚动"置灰（与连续滚动互斥，R-B）。选中态读 VM 当前状态
             val isDualCol = readerPreferences.columns == 2
             Text(stringResource(R.string.auto_read_mode), style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -107,7 +106,7 @@ fun AutoReadSettingsSheet(
                             disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                         ),
                         enabled = !isDisabled,
-                        onClick = { viewModel.updateAutoReadMode(id) }   //会话内存切换，即时生效；不落盘（v2）
+                        onClick = { viewModel.updateAutoReadMode(id) }
                     ) {
                         Text(text = label, style = MaterialTheme.typography.bodySmall)
                     }

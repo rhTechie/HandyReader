@@ -13,6 +13,64 @@ import org.junit.Test
  */
 class AutoReadViewPolicyTest {
 
+    @Test
+    fun `入口_已选择自动滚动时不受手动翻页模式影响`() {
+        for (scroll in 0..5) {
+            assertEquals(
+                0,
+                AutoReadViewPolicy.resolveInitialAutoReadMode(
+                    savedMode = 0,
+                    manualScrollType = scroll,
+                    isDualColumn = false,
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `入口_已选择覆盖翻页时保持覆盖翻页`() {
+        assertEquals(
+            1,
+            AutoReadViewPolicy.resolveInitialAutoReadMode(
+                savedMode = 1,
+                manualScrollType = 6,
+                isDualColumn = false,
+            )
+        )
+    }
+
+    @Test
+    fun `入口_双列下自动滚动选择回退覆盖翻页`() {
+        assertEquals(
+            1,
+            AutoReadViewPolicy.resolveInitialAutoReadMode(
+                savedMode = 0,
+                manualScrollType = 1,
+                isDualColumn = true,
+            )
+        )
+    }
+
+    @Test
+    fun `入口_旧数据按当前阅读视图派生`() {
+        assertEquals(
+            0,
+            AutoReadViewPolicy.resolveInitialAutoReadMode(
+                savedMode = null,
+                manualScrollType = 6,
+                isDualColumn = false,
+            )
+        )
+        assertEquals(
+            1,
+            AutoReadViewPolicy.resolveInitialAutoReadMode(
+                savedMode = null,
+                manualScrollType = 1,
+                isDualColumn = false,
+            )
+        )
+    }
+
     // ===== deriveAutoReadMode：入口派生 =====
 
     @Test

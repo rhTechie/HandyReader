@@ -5,15 +5,25 @@ import com.wxn.base.bean.TtsPlaybackStatus
 /**
  * 自动阅读呈现方式仲裁（docs/plans/2026-09-08-plan-auto-read-mode-arbitration.md v2 §3.1）。
  *
- * v2 裁决：自动阅读模式是派生值，不是存储值——每次进入由（手动翻页模式 + 双列开关）现算，
- * 不落盘（沿 FabDockPolicy 公开纯函数先例，便于单测）。
+ * 用户已选择的模式优先复用，旧数据或尚未选择时再按当前阅读视图派生。
  */
 object AutoReadViewPolicy {
     const val SCROLL_NO_ANIM = 0          //无动画翻页视图
     const val SCROLL_CONTINUOUS = 6       //连续滚动视图
 
+    /** 自动阅读入口模式。双列下自动滚动不可用时回退覆盖翻页。 */
+    fun resolveInitialAutoReadMode(
+        savedMode: Int?,
+        manualScrollType: Int,
+        isDualColumn: Boolean,
+    ): Int = when {
+        savedMode == 0 && !isDualColumn -> 0
+        savedMode == 1 -> 1
+        else -> deriveAutoReadMode(manualScrollType, isDualColumn)
+    }
+
     /**
-     * 自动阅读呈现方式派生（R-A/R-B/R-C）：唯一依据=手动翻页模式+双列开关，不落盘。
+     * 自动阅读呈现方式派生（R-A/R-B/R-C）：依据手动翻页模式和双列开关。
      * 连续滚动→自动滚动；其余→覆盖翻页。双列为防御性输入：互斥不变量下双列恒非 6，
      * 若不变量未来被破坏，双列也强制覆盖翻页（连续滚动视图双列非法）。
      */

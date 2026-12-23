@@ -262,8 +262,7 @@ class MainReadViewModel @Inject constructor(
     private val _autoReadPageChars = MutableStateFlow(0)
     val autoReadPageChars: StateFlow<Int> = _autoReadPageChars.asStateFlow()
 
-    /** 自动阅读呈现方式（会话内存态，不落盘——v2 裁决）：0=自动滚动, 1=覆盖翻页。
-     *  进入时由 [AutoReadViewPolicy.deriveAutoReadMode] 派生初始化；弹窗二选一仅改内存与会话内视图，退出随会话消失。 */
+    /** 自动阅读呈现方式：0=自动滚动，1=覆盖翻页。选择会持久化，当前会话同时保留即时状态。 */
     private val _autoReadMode = MutableStateFlow(1)
     val autoReadMode: StateFlow<Int> = _autoReadMode.asStateFlow()
 
@@ -3112,15 +3111,29 @@ class MainReadViewModel @Inject constructor(
 
     private fun startAutoReadInternal() {
         _autoReadPageChars.value = pageController.currentPage()?.text?.length ?: 0
-        // v2 派生（仲裁方案 §3.2.2）：模式由（手动翻页模式+双列）现算，入口零视图切换、零落盘。
-        // 手动 6 → 本就在滚动视图跑自动滚动；手动非 6 → 揭页叠加在当前翻页视图（触摸冻结，delegate 不参与）
+        // 已选择的自动阅读模式跨会话复用。老数据没有选择记录时，按当前手动视图兼容性派生。
         val prefs = readerPreferences.value
         //F2：会话权威值状态机统一由 tracker 承载（enter=建立恢复基准；epoch++ 使在途陈旧协程失效）
         sessionTracker.enter(prefs.scroll)
-        _autoReadMode.value = AutoReadViewPolicy.deriveAutoReadMode(prefs.scroll, prefs.columns == 2)
+        _autoReadMode.value = AutoReadViewPolicy.resolveInitialAutoReadMode(
+            savedMode = prefs.autoReadMode,
+            manualScrollType = prefs.scroll,
+            isDualColumn = prefs.columns == 2,
+        )
         // isAutoPage 仅翻页模式有意义（揭页绘制开关）；滚动模式由 scrollAdapter 驱动
         pageController.isAutoPage = _autoReadMode.value != 0
         autoReadController.start()
+
+        // 持久化的呈现方式可能与当前手动翻页视图不同。沿用会话内切换路径，
+        // 让自动滚动入口切到连续滚动，覆盖翻页入口从连续滚动切回无动画翻页。
+        val targetScroll = AutoReadViewPolicy.targetScrollForAutoMode(
+            _autoReadMode.value,
+            sessionTracker.sessionScroll,
+        )
+        if (targetScroll != sessionTracker.sessionScroll) {
+            sessionTracker.trackViewChange(targetScroll)
+            updateScrollType(targetScroll)
+        }
     }
 
     /**
@@ -3189,16 +3202,13 @@ class MainReadViewModel @Inject constructor(
         }
     }
 
-    /**
-     * 自动阅读呈现方式（弹窗二选一调用）：0=自动滚动, 1=覆盖翻页。v2 起为会话内存态，不落盘——
-     * 切换仅改内存并经 [updateScrollType] 仲裁会话内底层视图（其 S6 钩子自动同步 isAutoPage）；
-     * 写入的 scroll 在退出时被 [finishAutoReadSession] 还原，对手动设置的影响被会话边界吞掉。
-     */
+    /** 自动阅读呈现方式（弹窗二选一调用）：0=自动滚动，1=覆盖翻页。选择持久化，底层视图切换仍限于当前会话。 */
     fun updateAutoReadMode(mode: Int) {
         if (!autoReadController.isActive) return                        //会话守卫（四轮 N7）：非会话调用会产生无恢复基准的视图切换
         if (mode == 0 && readerPreferences.value.columns == 2) return   //双列与自动滚动互斥（R-B 运行时防线）
         _autoReadMode.value = mode
         viewModelScope.launch {
+            readerPrefsUtil.updateAutoReadMode(mode)
             //会话守卫（六轮 N14）：当前调用方全在主线程（viewModelScope=Main.immediate，launch 体
             //内联执行到首个挂起点）不可触发；防御未来离主线程调用——退出后滞后的切换协程
             //不得再动视图，否则同族于 N11/N12 的陈旧执行会污染刚恢复的手动模式
