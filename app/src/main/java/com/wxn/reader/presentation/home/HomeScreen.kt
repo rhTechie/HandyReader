@@ -33,7 +33,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.filled.Home
@@ -73,7 +72,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -113,7 +111,8 @@ fun HomeScreen(
     val navController = LocalNavController.current
 
     val appPreferences by viewModel.appPreferences.collectAsStateWithLifecycle()
-    val shelves by viewModel.shelves.collectAsStateWithLifecycle()
+    val shelfTabs by viewModel.shelfTabs.collectAsStateWithLifecycle()
+    val shelves = shelfTabs.shelves
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val booksInShelf by viewModel.booksInShelfSet.collectAsStateWithLifecycle()
     val books by viewModel.books.collectAsStateWithLifecycle()
@@ -383,14 +382,7 @@ fun HomeScreen(
     }
 
     val selectedTabRow by viewModel.selectedTabRow.collectAsStateWithLifecycle()
-    var selectedTab by viewModel.selectedTab
-
-//    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
-    val context = LocalContext.current
-
-    val allShelves = remember(shelves) { listOf(
-        context.getString(R.string.all_books)) + shelves.map { it.name } }
-    val pagerState = rememberPagerState { allShelves.size }
+    val selectedTab = shelfTabs.selectedIndex
 
     var searchMode by remember { mutableStateOf(false) }
     val selectedBooks by viewModel.selectedBooks.collectAsStateWithLifecycle()
@@ -465,25 +457,6 @@ fun HomeScreen(
             }
         }
 
-    LaunchedEffect(selectedTab) {
-        pagerState.animateScrollToPage(selectedTab)
-        viewModel.clearBookSelection()
-        if (selectedTab == 0) {
-            viewModel.updateCurrentShelf(null)
-        } else {
-            val shelf = shelves.getOrNull(selectedTab - 1)
-            viewModel.updateCurrentShelf(shelf, selectedTab)
-            shelf?.let { viewModel.getBooksForShelf(it.id) }
-        }
-    }
-
-    LaunchedEffect(pagerState.currentPage, pagerState.isScrollInProgress) {
-        if (!pagerState.isScrollInProgress) {
-            selectedTab = pagerState.currentPage
-        }
-    }
-
-
     if (appPreferences != null) {
         Box(modifier = Modifier.fillMaxSize()) {
             PageBackground(viewModel)
@@ -522,7 +495,7 @@ fun HomeScreen(
                         ) {
                             CustomTopAppBar(
                                 viewModel = viewModel,
-                                selectedTab = selectedTab,
+                                selectedShelf = shelfTabs.selectedShelf,
                                 selectedBooks = selectedBooks,
                                 selectionMode = selectionMode,
                                 selectAll = {
@@ -715,7 +688,7 @@ fun HomeScreen(
                             },
                         )
                     } else if (selectedTabRow == 1) {
-                        HomeShelfsPanel(innerPadding, pagerState, viewModel)
+                        HomeShelfsPanel(innerPadding, shelfTabs, viewModel)
                     } else if (selectedTabRow == 2) {
                         HomeMinePanel(innerPadding, viewModel)
                     }

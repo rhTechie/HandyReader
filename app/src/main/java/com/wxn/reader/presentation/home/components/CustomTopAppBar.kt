@@ -63,7 +63,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.wxn.reader.R
 import com.wxn.reader.data.model.AppPreferences
@@ -81,7 +80,7 @@ import java.io.File
 @Composable
 fun CustomTopAppBar(
     viewModel: HomeViewModel,
-    selectedTab: Int,
+    selectedShelf: Shelf?,
     selectedBooks: List<Book>,
     selectionMode: Boolean,
     selectAll: () -> Unit,
@@ -92,7 +91,6 @@ fun CustomTopAppBar(
     currentShelfBookCount: Int,
     toggleSearchMode: () -> Unit,
 ) {
-    val shelves by viewModel.shelves.collectAsStateWithLifecycle()
     var dropdownMenuExpanded by remember { mutableStateOf(false) }
     val dropdownMenuOffset = remember { mutableStateOf(DpOffset.Zero) }
     var showConfirmDialog by remember { mutableStateOf(false) }
@@ -141,10 +139,7 @@ fun CustomTopAppBar(
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = when (selectedTab) {
-                                    0 -> "$totalBooks"
-                                    else -> "$currentShelfBookCount"
-                                },
+                                text = if (selectedShelf == null) "$totalBooks" else "$currentShelfBookCount",
                                 maxLines = 1,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -224,11 +219,11 @@ fun CustomTopAppBar(
                     },
                     offset = dropdownMenuOffset.value
                 ) {
-                    if (selectedTab != 0) {
+                    if (selectedShelf != null) {
                         DropdownMenuItem(
                             onClick = {
                                 // Show confirmation dialog
-                                shelfToRemove = shelves[selectedTab - 1]
+                                shelfToRemove = selectedShelf
                                 showConfirmDialog = true
                                 dropdownMenuExpanded = false
                             },
@@ -242,7 +237,7 @@ fun CustomTopAppBar(
                                     Text(
                                         stringResource(
                                             R.string.remove_shelf,
-                                            shelves[selectedTab - 1].name
+                                            selectedShelf.name
                                         ),
                                         color = MaterialTheme.colorScheme.error
                                     )

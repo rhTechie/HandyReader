@@ -18,6 +18,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
@@ -35,16 +37,26 @@ import com.wxn.reader.presentation.home.components.ListLayout
 import com.wxn.reader.presentation.home.components.SortFilterModal
 import com.wxn.reader.presentation.sharedComponents.Shelves
 import com.wxn.reader.presentation.sharedComponents.dialogs.AddShelfDialog
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 
 
 @Composable
 fun HomeShelfsPanel(
     innerPadding: PaddingValues,
-    pagerState: PagerState,
+    tabs: ShelfTabs,
     viewModel: HomeViewModel
 ) {
-    var selectedTab by viewModel.selectedTab
-    val shelves by viewModel.shelves.collectAsStateWithLifecycle()
+    val shelves = tabs.shelves
+    val shelfIds = shelves.map { it.id }
+    val scope = rememberCoroutineScope()
+    // 恢复或排序时，从当前书架创建分页器，初始页不代表用户切换。
+    val pagerState = remember(shelfIds) {
+        PagerState(currentPage = tabs.selectedIndex) { shelfIds.size + 1 }
+    }
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }.drop(1).collect(viewModel::selectShelf)
+    }
 
     val selectedBooks by viewModel.selectedBooks.collectAsStateWithLifecycle()
     val appPreferences by viewModel.appPreferences.collectAsStateWithLifecycle()
@@ -63,12 +75,13 @@ fun HomeShelfsPanel(
                 .padding(innerPadding)
         ) {
             Shelves(
-                appPreferences = appPreferences!!,
                 shelves = shelves,
-                selectedTab = selectedTab,
+                selectedTab = tabs.selectedIndex,
                 onTabSelected = { index ->
-                    selectedTab = index
+                    scope.launch { pagerState.animateScrollToPage(index) }
                 },
+                onRenameShelf = viewModel::updateShelf,
+                onDeleteShelf = viewModel::removeShelf,
                 onShowAddShelfDialog = {
                     viewModel.clearBookSelection()
                     showAddShelfDialog = true

@@ -35,7 +35,7 @@
     <string name="reading_time_full">%1$d 小时 %2$d 分钟 %3$d 秒</string>
     <string name="shelves">书架</string>
     <string name="add_shelf">添加书架</string>
-    <string name="edit_shelf">编辑书架</string>
+    <string name="edit_shelf">重命名书架</string>
     <string name="shelf_name">书架名称</string>
     <string name="shelf_name_is_required">书架名称为必填项</string>
     <string name="shelf_name_already_exists">书架名称已存在</string>

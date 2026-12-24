@@ -36,7 +36,7 @@
     <string name="reading_time_full">%1$d h %2$d min %3$d s</string>
     <string name="shelves">Shelves</string>
     <string name="add_shelf">Add Shelf</string>
-    <string name="edit_shelf">Edit Shelf</string>
+    <string name="edit_shelf">Rename Shelf</string>
     <string name="shelf_name">Shelf Name</string>
     <string name="shelf_name_is_required">Shelf name is required</string>
     <string name="shelf_name_already_exists">Shelf name already exists</string>

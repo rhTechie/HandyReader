@@ -34,6 +34,7 @@ import com.wxn.reader.domain.use_case.shelves.GetBooksForShelfUseCase
 import com.wxn.reader.domain.use_case.shelves.GetShelvesUseCase
 import com.wxn.reader.domain.use_case.shelves.RemoveBooksFromShelfUseCase
 import com.wxn.reader.domain.use_case.shelves.RemoveShelfUseCase
+import com.wxn.reader.domain.use_case.shelves.UpdateShelfUseCase
 import com.wxn.reader.navigation.buildReaderRoute
 import androidx.compose.material3.SnackbarDuration
 import com.wxn.reader.presentation.home.states.ImportProgressState
@@ -90,6 +91,7 @@ class HomeViewModel
 
     private val addShelfUseCase: AddShelfUseCase,
     private val removeShelfUseCase: RemoveShelfUseCase,
+    private val updateShelfUseCase: UpdateShelfUseCase,
     private val getShelvesUseCase: GetShelvesUseCase,
     private val addBookToShelfUseCase: AddBookToShelfUseCase,
     private val removeBooksFromShelfUseCase: RemoveBooksFromShelfUseCase,
@@ -111,9 +113,8 @@ class HomeViewModel
     private val context: Context
         get() = getApplication<Application>().applicationContext
 
-    private val _shelves = MutableStateFlow<List<Shelf>>(emptyList())
-    val shelves: StateFlow<List<Shelf>> = _shelves.asStateFlow()
-
+    private val _shelfTabs = MutableStateFlow(ShelfTabs())
+    val shelfTabs = _shelfTabs.asStateFlow()
 
     private val _appPreferences = MutableStateFlow<AppPreferences?>(null)
     val appPreferences: StateFlow<AppPreferences?> = _appPreferences.asStateFlow()
@@ -139,14 +140,9 @@ class HomeViewModel
     private val _booksInShelfSet = MutableStateFlow<Set<Long>>(emptySet())
     val booksInShelfSet: StateFlow<Set<Long>> = _booksInShelfSet.asStateFlow()
 
-    private val _currentShelf = MutableStateFlow<Shelf?>(null)
-    private val currentShelf: StateFlow<Shelf?> = _currentShelf.asStateFlow()
-
-
     private val _selectedTabRow = MutableStateFlow(-1)
     val selectedTabRow: StateFlow<Int> = _selectedTabRow.asStateFlow()
 
-    var selectedTab = mutableStateOf(0)
     private var tabInitialized = false
 
     private val _searchQuery = MutableStateFlow("")
@@ -413,10 +409,7 @@ class HomeViewModel
         viewModelScope.launch {
             val preferences = appPreferencesUtil.appPrefsFlow.first()
             coroutineScope {
-                launch {
-                    val lastTabIndex = preferences.lastOpenShelfTabIndex
-                    loadShelves(lastTabIndex)
-                }
+                launch { loadShelves(preferences) }
                 launch { observeBooks(preferences, silent = true) }
                 launch { observeAppPreferences() }
                 launch {
@@ -465,13 +458,13 @@ class HomeViewModel
                     combine(
                         getBooksUseCase.getSortedBooks(sortBy, isAscending, readingStatus, fileType),
                         searchQuery,
-                        currentShelf,
+                        shelfTabs,
                         booksInShelfSet,
-                    ) { books, query, shelf, shelfBookIds ->
+                    ) { books, query, tabs, shelfBookIds ->
                         books.filter { book ->
                             val matchesSearch =
                                 query.isBlank() || book.title.contains(query, ignoreCase = true)
-                            val matchesShelf = shelf == null || book.id in shelfBookIds
+                            val matchesShelf = tabs.selectedShelf == null || book.id in shelfBookIds
                             matchesSearch && matchesShelf
                         }
                     }
@@ -486,36 +479,35 @@ class HomeViewModel
         _openLastBookRoute.value = ""
     }
 
-    private fun loadShelves(lastOpenShelfTabIndex: Int = 0) {
-        Logger.i("HomeViewModel::loadShelves::lastOpenShelfTabIndex=$lastOpenShelfTabIndex")
-        viewModelScope.launchIO {
-            var isFirstEmission = true
-            getShelvesUseCase().collect { shelves ->
-                _shelves.value = shelves
-
-                if (isFirstEmission && shelves.isNotEmpty()) {
-                    isFirstEmission = false
-                    val safeIndex = lastOpenShelfTabIndex.coerceIn(0, shelves.size)
-                    if (safeIndex > 0) {
-                        updateCurrentShelf(shelves[safeIndex - 1], safeIndex, false)
-                    }
-                }
-            }
+    private suspend fun loadShelves(preferences: AppPreferences) {
+        var first = true
+        getShelvesUseCase().collect { shelves ->
+            val id = if (first) preferences.lastOpenShelfId else shelfTabs.value.selectedShelf?.id
+            val legacyIndex = if (first) preferences.lastOpenShelfTabIndex else 0
+            first = false
+            val tabs = ShelfTabs.restore(shelves, id, legacyIndex)
+            // 首次迁移旧位置，或所选书架已被删除。正常恢复不写入。
+            val deleted = id != null && id != 0L && tabs.selectedShelf == null
+            applyShelfTabs(tabs, persist = legacyIndex != 0 || deleted)
         }
     }
 
-    fun updateCurrentShelf(shelf: Shelf?, index: Int = 0, storeIndex: Boolean = true) {
-        Logger.i("HomeViewModel::updateCurrentShelf::shelf=${shelf}, index=$index, storeIndex=$storeIndex")
-        _currentShelf.value = shelf
-        selectedTab.value = index
+    fun selectShelf(index: Int) {
+        val tabs = shelfTabs.value
+        if (index !in 0..tabs.shelves.size || index == tabs.selectedIndex) return
+        applyShelfTabs(tabs.copy(selectedShelf = tabs.shelves.getOrNull(index - 1)), persist = true)
+    }
 
-        if (storeIndex) {
-            viewModelScope.launch {
-                val appPref = _appPreferences.value ?: return@launch
-                val appPreferences = appPref.copy(lastOpenShelfTabIndex = index)
-                updateAppPreferences(appPreferences)
-                Logger.d("HomeViewModel::updateCurrentShelf::shelf=${shelf}, index=$index")
-            }
+    private fun applyShelfTabs(tabs: ShelfTabs, persist: Boolean) {
+        val id = tabs.selectedShelf?.id
+        val changed = id != shelfTabs.value.selectedShelf?.id
+        _shelfTabs.value = tabs
+        if (changed) {
+            clearBookSelection()
+            getBooksForShelf(id)
+        }
+        if (persist) {
+            viewModelScope.launch { appPreferencesUtil.updateLastOpenShelf(id) }
         }
     }
 
@@ -783,11 +775,20 @@ class HomeViewModel
     fun addShelf(shelfName: String) {
         viewModelScope.launchIO {
             try {
-                val currentShelves = _shelves.value.toMutableList()
-                val newOrder = currentShelves.size
+                val newOrder = shelfTabs.value.shelves.size
                 addShelfUseCase(shelfName, newOrder)
             } catch (e: Exception) {
                 showSnackbar(stringResource(R.string.failed_to_add_shelf, e.message.orEmpty()))
+            }
+        }
+    }
+
+    fun updateShelf(shelf: Shelf) {
+        viewModelScope.launch {
+            try {
+                updateShelfUseCase(shelf)
+            } catch (e: Exception) {
+                showSnackbar(stringResource(R.string.shelves_failed_to_update, e.message.orEmpty()))
             }
         }
     }
@@ -857,10 +858,11 @@ class HomeViewModel
         return getBooksForShelfUseCase(shelfId)
     }
 
-    fun getBooksForShelf(shelfId: Long)  {
+    private fun getBooksForShelf(shelfId: Long?) {
         Logger.d("HomeViewModel::getBooksForShelf::shelfId=$shelfId")
         booksForShelfJob?.cancel()
         _booksInShelfSet.value = emptySet()
+        if (shelfId == null) return
         booksForShelfJob = viewModelScope.launch {
             getBooksForShelfUseCase(shelfId).collect { books: List<Book> ->
                 _booksInShelfSet.value = books.map { it.id }.toSet()

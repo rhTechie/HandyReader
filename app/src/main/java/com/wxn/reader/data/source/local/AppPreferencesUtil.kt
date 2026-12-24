@@ -55,6 +55,7 @@ class AppPreferencesUtil @Inject constructor(context: Context) {
         val IS_READER_GUIDE_SHOWN = booleanPreferencesKey("is_reader_guide_shown")
 
         val LAST_OPEN_SHELF_TAB_INDEX = intPreferencesKey("last_open_shelf_tab_index")
+        private val LAST_OPEN_SHELF_ID = longPreferencesKey("last_open_shelf_id")
         val RECENT_BOOKS_TOGGLE = stringPreferencesKey("recent_books_toggle")
         // Default values
         val defaultPreferences = AppPreferences(
@@ -143,6 +144,7 @@ class AppPreferencesUtil @Inject constructor(context: Context) {
             lastBookId = preferences[LAST_OPEN_BOOK_ID] ?: defaultPreferences.lastBookId,
             isReaderGuideShown = preferences[IS_READER_GUIDE_SHOWN] ?: defaultPreferences.isReaderGuideShown,
             lastOpenShelfTabIndex = preferences[LAST_OPEN_SHELF_TAB_INDEX] ?: defaultPreferences.lastOpenShelfTabIndex,
+            lastOpenShelfId = preferences[LAST_OPEN_SHELF_ID],
             recentBooksToggle = preferences[RECENT_BOOKS_TOGGLE]?.let { runCatching { RecentToggle.valueOf(it) }.getOrDefault(defaultPreferences.recentBooksToggle) } ?: defaultPreferences.recentBooksToggle
         )
     }
@@ -191,8 +193,15 @@ class AppPreferencesUtil @Inject constructor(context: Context) {
             preferences[AUTO_OPEN_LAST_READ] = newPreferences.autoOpenLastRead
             preferences[LAST_OPEN_BOOK_ID] = newPreferences.lastBookId
             preferences[IS_READER_GUIDE_SHOWN] = newPreferences.isReaderGuideShown
-            preferences[LAST_OPEN_SHELF_TAB_INDEX] = newPreferences.lastOpenShelfTabIndex
             preferences[RECENT_BOOKS_TOGGLE] = newPreferences.recentBooksToggle.name
+        }
+    }
+
+    // 阅读页等调用方可能持有旧的偏好快照，书架选择只在这里单独写入。
+    suspend fun updateLastOpenShelf(id: Long?) {
+        dataStore.edit { preferences ->
+            preferences[LAST_OPEN_SHELF_ID] = id ?: 0L
+            preferences.remove(LAST_OPEN_SHELF_TAB_INDEX)
         }
     }
 

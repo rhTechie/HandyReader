@@ -33,7 +33,8 @@ data class AppPreferences(
 
     val isReaderGuideShown: Boolean = false,
 
-    val lastOpenShelfTabIndex: Int,
+    val lastOpenShelfTabIndex: Int, // 旧版位置，仅用于首次迁移
+    val lastOpenShelfId: Long? = null,
 
     val recentBooksToggle: RecentToggle = RecentToggle.READ,
 )

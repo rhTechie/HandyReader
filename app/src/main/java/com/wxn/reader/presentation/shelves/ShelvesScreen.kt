@@ -1,6 +1,5 @@
 package com.wxn.reader.presentation.shelves
 
-import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,7 +15,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -31,6 +29,7 @@ import com.wxn.reader.navigation.Screens
 import com.wxn.reader.presentation.sharedComponents.AppTopAppBar
 import com.wxn.reader.presentation.sharedComponents.dialogs.AddShelfDialog
 import com.wxn.reader.presentation.sharedComponents.dialogs.DeleteShelfDialog
+import com.wxn.reader.presentation.sharedComponents.dialogs.RenameShelfDialog
 import com.wxn.reader.util.PurchaseHelper
 import kotlinx.coroutines.launch
 import kotlin.collections.isNotEmpty
@@ -41,7 +40,6 @@ fun ShelvesScreen(
     viewModel: ShelvesViewModel = hiltViewModel()
 ) {
     val purchaseHelper: PurchaseHelper = PurchaseHelperController.current
-    val context = LocalContext.current
     val navController: NavHostController = LocalNavController.current
 
     val shelvesState by viewModel.shelvesState.collectAsStateWithLifecycle()
@@ -200,62 +198,15 @@ fun ShelvesScreen(
             }
 
 
-            if (showEditShelfDialog && selectedShelf != null) {
-                var editedShelfName by remember { mutableStateOf(selectedShelf!!.name) }
-
-                AlertDialog(
-                    onDismissRequest = {
+            selectedShelf?.takeIf { showEditShelfDialog }?.let { shelf ->
+                RenameShelfDialog(
+                    shelf = shelf,
+                    shelves = (shelvesState as? ShelvesState.Success)?.shelves.orEmpty(),
+                    onDismiss = {
                         showEditShelfDialog = false
                         selectedShelf = null
                     },
-                    title = { Text(stringResource(R.string.edit_shelf)) },
-                    text = {
-                        OutlinedTextField(
-                            value = editedShelfName,
-                            onValueChange = { editedShelfName = it },
-                            label = { Text(stringResource(R.string.shelf_name)) }
-                        )
-                    },
-                    confirmButton = {
-                        TextButton(onClick = {
-                            when {
-                                editedShelfName.isBlank() -> {
-                                    Toast.makeText(
-                                        context,
-                                        context.getString(R.string.shelf_name_is_required),
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-
-                                (shelvesState as? ShelvesState.Success)?.shelves?.any {
-                                    it.name.equals(
-                                        editedShelfName,
-                                        ignoreCase = true
-                                    ) && it.id != selectedShelf!!.id
-                                } == true -> {
-                                    Toast.makeText(
-                                        context,
-                                        context.getString(R.string.shelf_name_already_exists),
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-
-                                else -> {
-                                    val updatedShelf = selectedShelf!!.copy(name = editedShelfName)
-                                    viewModel.updateShelf(updatedShelf)
-                                    selectedShelf = null
-                                    showEditShelfDialog = false
-                                }
-                            }
-                        }) {
-                            Text(stringResource(R.string.save))
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { showEditShelfDialog = false }) {
-                            Text(stringResource(R.string.cancel))
-                        }
-                    }
+                    onConfirm = viewModel::updateShelf
                 )
             }
 
