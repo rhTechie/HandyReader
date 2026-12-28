@@ -3,9 +3,11 @@ package com.wxn.reader.domain.use_case.books
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.room.withTransaction
 import com.wxn.base.bean.Book
 import com.wxn.base.util.Logger
 import com.wxn.reader.data.dto.DeletedBookEntity
+import com.wxn.reader.data.source.local.AppDatabase
 import com.wxn.reader.data.source.local.DeviceLocalStore
 import com.wxn.reader.data.source.local.dao.AnnotationDao
 import com.wxn.reader.data.source.local.dao.BookmarkDao
@@ -27,10 +29,10 @@ import javax.inject.Inject
  * - 不再 `chapterDao.deleteChaptersByBookId`(章节保留,复活时可用)。
  * - SAF 权限释放 / 文件清理 / scan 白名单等"文件层"逻辑保留(同步不关心文件)。
  *
- * 复活流程:v2.6 §4.3.4(含 P1-C 时钟修复 + 子表一并复活)。一期由"回收站"页面触发,
- *   调用 [restore] 方法:`updateDeletedFlag(bookId, false)` + 各子表 `reviveByBook`。
+ * 用户从手机存储扫描结果重新选择已移除的书时，[restore] 恢复原书及其阅读记录。
  */
 class DeleteBookUseCase @Inject constructor(
+    private val appDatabase: AppDatabase,
     private val repository: BooksRepository,
     private val annotationDao: AnnotationDao,
     private val noteDao: NoteDao,
@@ -51,10 +53,12 @@ class DeleteBookUseCase @Inject constructor(
 
         // ★ 软删除:books + 子表,推 deletedHlc 用于墓碑传播
         val ts = hlc.now()
-        repository.updateDeletedFlag(bookId, true)
-        annotationDao.markDeletedByBook(bookId, ts.l, ts.c, ts.deviceId)
-        noteDao.markDeletedByBook(bookId, ts.l, ts.c, ts.deviceId)
-        bookmarkDao.markDeletedByBook(bookId, ts.l, ts.c, ts.deviceId)
+        appDatabase.withTransaction {
+            repository.updateDeletedFlag(bookId, true)
+            annotationDao.markDeletedByBook(bookId, ts.l, ts.c, ts.deviceId)
+            noteDao.markDeletedByBook(bookId, ts.l, ts.c, ts.deviceId)
+            bookmarkDao.markDeletedByBook(bookId, ts.l, ts.c, ts.deviceId)
+        }
 
         // 章节保留(复活时可用);不删除 chapterCacheDir
 
@@ -79,17 +83,18 @@ class DeleteBookUseCase @Inject constructor(
     }
 
     /**
-     * ★ 复活一本书(回收站恢复):books.deleted=0 + 子表 deleted=0。
+     * 恢复书籍和相关阅读记录。原文件授权失效时，可使用本次扫描选中的文件。
      * 复活时清空子表 deletedHlc(避免下次合并被墓碑覆盖)。
      */
-    suspend fun restore(bookId: Long) {
-        repository.updateDeletedFlag(bookId, false)
-        annotationDao.reviveByBook(bookId)
-        noteDao.reviveByBook(bookId)
-        bookmarkDao.reviveByBook(bookId)
-        // 扫描白名单移除(若存在),避免扫描器因白名单跳过该书
-        runCatching {
-            // DeletedBookDao 按 documentId 管理;复活无需精确移除白名单(白名单仅在扫描时生效)
+    suspend fun restore(bookId: Long, scannedFileUri: String? = null) {
+        appDatabase.withTransaction {
+            if (scannedFileUri != null) {
+                appDatabase.bookDao().updateScannedBookUri(bookId, scannedFileUri)
+            }
+            check(repository.updateDeletedFlag(bookId, false) == 1) { "Book $bookId is missing" }
+            annotationDao.reviveByBook(bookId)
+            noteDao.reviveByBook(bookId)
+            bookmarkDao.reviveByBook(bookId)
         }
     }
 

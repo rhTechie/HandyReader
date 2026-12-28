@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.wxn.reader.R
@@ -116,20 +117,8 @@ fun ImportOverlay(
                                 modifier = Modifier.size(48.dp)
                             )
                             Spacer(Modifier.height(16.dp))
-                            val message = when {
-                                importState.success > 0 && importState.failures > 0 ->
-                                    stringResource(R.string.import_partial_success,
-                                        importState.success, importState.failures)
-                                importState.success > 0 ->
-                                    stringResource(R.string.import_success,
-                                        importState.success, importState.duplicates)
-                                importState.failures > 0 ->
-                                    stringResource(R.string.import_partial_success, 0, importState.failures)
-                                else ->
-                                    stringResource(R.string.import_success, 0, importState.duplicates)
-                            }
                             Text(
-                                text = message,
+                                text = importState.summary.message(LocalContext.current),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )

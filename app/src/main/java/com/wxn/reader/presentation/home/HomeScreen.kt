@@ -1,7 +1,11 @@
 package com.wxn.reader.presentation.home
 
+import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,7 +22,10 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -44,6 +51,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -65,11 +73,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
@@ -97,10 +107,14 @@ import com.wxn.reader.presentation.home.components.CustomTopAppBar
 import com.wxn.reader.presentation.sharedComponents.AppTopAppBar
 import com.wxn.reader.presentation.home.components.HomeFloatingActionButton
 import com.wxn.reader.presentation.home.components.ImportOverlay
+import com.wxn.reader.presentation.home.components.ScanDirectoriesDialog
+import com.wxn.reader.presentation.home.components.StorageDiscoveryDialog
 import com.wxn.reader.presentation.home.overview.HomeOverviewPanel
 import com.wxn.reader.presentation.home.states.ImportProgressState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import com.wxn.reader.util.PurchaseHelper
+import com.wxn.reader.util.SharedStorageBookScanner
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,6 +123,7 @@ fun HomeScreen(
 ) {
     val purchaseHelper: PurchaseHelper = PurchaseHelperController.current
     val navController = LocalNavController.current
+    val context = LocalContext.current
 
     val appPreferences by viewModel.appPreferences.collectAsStateWithLifecycle()
     val shelfTabs by viewModel.shelfTabs.collectAsStateWithLifecycle()
@@ -118,11 +133,11 @@ fun HomeScreen(
     val books by viewModel.books.collectAsStateWithLifecycle()
 
     val importProgress by viewModel.importProgressState.collectAsStateWithLifecycle()
+    val storageDiscovery by viewModel.storageDiscovery.collectAsStateWithLifecycle()
+    val isScanningLibrary by viewModel.isScanningLibrary.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarEvent by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
-    // D8：ON_RESUME 接入前台检测（仅重置 reviewInFlight/committedThisShow）
-    // K4/K5：触发2 已改为 onCleared→SharedFlow，ON_RESUME 不再评估条件2
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
         viewModel.onAppForeground()
     }
@@ -130,11 +145,13 @@ fun HomeScreen(
 
     LaunchedEffect(snackbarEvent) {
         snackbarEvent?.let { event ->
-            snackbarHostState.showSnackbar(
-                message = event.message,
-                duration = event.duration
-            )
-            viewModel.clearSnackbarMessage()
+            val timeout = event.dismissAfterMillis
+            if (timeout == null) {
+                snackbarHostState.showSnackbar(event)
+            } else {
+                withTimeoutOrNull(timeout) { snackbarHostState.showSnackbar(event) }
+            }
+            viewModel.clearSnackbarMessage(event)
         }
     }
     val showFabGuide by viewModel.showFabGuide.collectAsStateWithLifecycle()
@@ -392,7 +409,7 @@ fun HomeScreen(
     var showSortModal by viewModel.showSortModal
     var showMetadataModal by viewModel.showMetadataModal
 
-    var showSelectDirectoryDialog by remember { mutableStateOf(false) }
+    var showScanDirectoriesDialog by rememberSaveable { mutableStateOf(false) }
     var fabExpanded by remember { mutableStateOf(false) }
     var selectionFabExpanded by remember { mutableStateOf(false) }
     var showShelfPickerDialog by rememberSaveable { mutableStateOf(false) }
@@ -438,16 +455,19 @@ fun HomeScreen(
 
     val lastOpenBookRoute by viewModel.openLastBookRoute.collectAsStateWithLifecycle()
 
+    var showSharedStoragePermissionDialog by rememberSaveable { mutableStateOf(false) }
+    val sharedStorageSettingsLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            viewModel.scanSharedStorage()
+        }
+    val legacyStoragePermissionLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            viewModel.scanSharedStorage()
+        }
+
     val getDirectoryPermissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
-            uri?.let {
-//                context.contentResolver.takePersistableUriPermission(
-//                    it,
-//                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-//                )
-//                viewModel.addScanDirectory(it.toString())
-                viewModel.addScanDirectory(it)
-            }
+            uri?.let(viewModel::addScanDirectory)
         }
 
     val importFileLauncher =
@@ -458,58 +478,80 @@ fun HomeScreen(
         }
 
     if (appPreferences != null) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        val briefNotice = snackbarHostState.currentSnackbarData?.takeIf {
+            (it.visuals as? HomeViewModel.SnackbarEvent)?.dismissAfterMillis != null
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(briefNotice) {
+                    if (briefNotice != null) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            if (waitForUpOrCancellation(PointerEventPass.Initial) != null) {
+                                briefNotice.dismiss()
+                            }
+                        }
+                    }
+                }
+        ) {
             PageBackground(viewModel)
 
             Scaffold(
                 topBar = {
-                    if (selectedTabRow == 0) {
-                        AppTopAppBar(
-                            modifier = Modifier.fillMaxWidth(),
-                            title = { Text(stringResource(R.string.home)) }
-                        )
-                    } else {
-                        AnimatedVisibility(
-                            visible = searchMode,
-                            enter = slideInHorizontally(initialOffsetX = { it }),
-                            exit = slideOutHorizontally(targetOffsetX = { it })
-                        ) {
+                    Column {
+                        if (selectedTabRow == 0) {
                             AppTopAppBar(
                                 modifier = Modifier.fillMaxWidth(),
-                                title = {
-                                    CustomSearchBar(
-                                        query = searchQuery,
-                                        onQueryChange = { viewModel.updateSearchQuery(it) },
-                                        onClose = {
-                                            searchMode = false
-                                            viewModel.updateSearchQuery("")
-                                        }
-                                    )
-                                }
+                                title = { Text(stringResource(R.string.home)) }
                             )
+                        } else {
+                            AnimatedVisibility(
+                                visible = searchMode,
+                                enter = slideInHorizontally(initialOffsetX = { it }),
+                                exit = slideOutHorizontally(targetOffsetX = { it })
+                            ) {
+                                AppTopAppBar(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    title = {
+                                        CustomSearchBar(
+                                            query = searchQuery,
+                                            onQueryChange = { viewModel.updateSearchQuery(it) },
+                                            onClose = {
+                                                searchMode = false
+                                                viewModel.updateSearchQuery("")
+                                            }
+                                        )
+                                    }
+                                )
+                            }
+                            AnimatedVisibility(
+                                visible = !searchMode,
+                                enter = slideInHorizontally(initialOffsetX = { -it }),
+                                exit = slideOutHorizontally(targetOffsetX = { -it })
+                            ) {
+                                CustomTopAppBar(
+                                    viewModel = viewModel,
+                                    selectedShelf = shelfTabs.selectedShelf,
+                                    selectedBooks = selectedBooks,
+                                    selectionMode = selectionMode,
+                                    selectAll = {
+                                        viewModel.selectAllBooks(books)
+                                    },
+                                    appPreferences = appPreferences!!,
+                                    toggleLayoutModal = { showLayoutModal = true },
+                                    toggleSortFilterModal = { showSortModal = true },
+                                    totalBooks = books.size,
+                                    currentShelfBookCount = booksInShelf.size,
+                                    isScanningLibrary = isScanningLibrary,
+                                    toggleSearchMode = {
+                                        searchMode = true
+                                    },
+                                )
+                            }
                         }
-                        AnimatedVisibility(
-                            visible = !searchMode,
-                            enter = slideInHorizontally(initialOffsetX = { -it }),
-                            exit = slideOutHorizontally(targetOffsetX = { -it })
-                        ) {
-                            CustomTopAppBar(
-                                viewModel = viewModel,
-                                selectedShelf = shelfTabs.selectedShelf,
-                                selectedBooks = selectedBooks,
-                                selectionMode = selectionMode,
-                                selectAll = {
-                                    viewModel.selectAllBooks(books)
-                                },
-                                appPreferences = appPreferences!!,
-                                toggleLayoutModal = { showLayoutModal = true },
-                                toggleSortFilterModal = { showSortModal = true },
-                                totalBooks = books.size,
-                                currentShelfBookCount = booksInShelf.size,
-                                toggleSearchMode = {
-                                    searchMode = true
-                                },
-                            )
+                        if (isScanningLibrary) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
                     }
                 },
@@ -624,7 +666,14 @@ fun HomeScreen(
                                             ToastUtil.show(R.string.no_file_manager_found)
                                         }
                                     },
-                                    onAddScanDirClick = { showSelectDirectoryDialog = true },
+                                    onScanDirectoriesClick = { showScanDirectoriesDialog = true },
+                                    onScanSharedStorageClick = {
+                                        if (SharedStorageBookScanner.hasPermission(context)) {
+                                            viewModel.scanSharedStorage()
+                                        } else {
+                                            showSharedStoragePermissionDialog = true
+                                        }
+                                    },
                                     onOpdsClick = {
                                         navController.navigateToScreen(
                                             Screens.OpdsCatalogListScreen.route
@@ -722,16 +771,19 @@ fun HomeScreen(
                     .navigationBarsPadding()
                     .padding(bottom = 88.dp)  // Bottom navigation的高度 + 8dp的间隔
             ) { data ->
+                val brief = (data.visuals as? HomeViewModel.SnackbarEvent)?.dismissAfterMillis != null
                 Snackbar(
-                    action = {
-                        TextButton(onClick = { data.dismiss() }) {
-                            Text(stringResource(R.string.dismiss))
+                    action = if (brief) null else {
+                        {
+                            TextButton(onClick = { data.dismiss() }) {
+                                Text(stringResource(R.string.dismiss))
+                            }
                         }
                     },
                     containerColor = MaterialTheme.colorScheme.surfaceVariant,
                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 ) {
-                    Text(data.visuals.message, maxLines = 2)
+                    Text(data.visuals.message)
                 }
             }
 
@@ -797,28 +849,64 @@ fun HomeScreen(
         Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
     }
 
-    if (showSelectDirectoryDialog) {
+    StorageDiscoveryDialog(
+        state = storageDiscovery,
+        onDismiss = viewModel::dismissStorageDiscovery,
+        onImport = viewModel::importDiscoveredBooks,
+    )
+
+    if (showSharedStoragePermissionDialog) {
         AlertDialog(
-            onDismissRequest = { showSelectDirectoryDialog = false },
-            title = { Text(stringResource(R.string.select_directory)) },
-            text = { Text(stringResource(R.string.choose_a_directory_to_add_to_the_scan_list)) },
+            onDismissRequest = { showSharedStoragePermissionDialog = false },
+            title = { Text(stringResource(R.string.scan_shared_storage)) },
+            text = { Text(stringResource(R.string.shared_storage_scan_permission_explanation)) },
             confirmButton = {
                 Button(onClick = {
-                    showSelectDirectoryDialog = false
-                    try {
-                        getDirectoryPermissionLauncher.launch(null)
-                    } catch (_: ActivityNotFoundException) {
-                        ToastUtil.show(R.string.no_file_manager_found)
+                    showSharedStoragePermissionDialog = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        try {
+                            sharedStorageSettingsLauncher.launch(
+                                Intent(
+                                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                    Uri.fromParts("package", context.packageName, null)
+                                )
+                            )
+                        } catch (_: ActivityNotFoundException) {
+                            try {
+                                sharedStorageSettingsLauncher.launch(
+                                    Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                                )
+                            } catch (_: ActivityNotFoundException) {
+                                ToastUtil.show(R.string.shared_storage_scan_permission_missing)
+                            }
+                        }
+                    } else {
+                        legacyStoragePermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
                     }
                 }) {
-                    Text(stringResource(R.string.select))
+                    Text(stringResource(R.string.shared_storage_scan_grant_access))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showSelectDirectoryDialog = false }) {
+                TextButton(onClick = { showSharedStoragePermissionDialog = false }) {
                     Text(stringResource(R.string.cancel))
                 }
             }
+        )
+    }
+
+    if (showScanDirectoriesDialog) {
+        ScanDirectoriesDialog(
+            directories = appPreferences?.scanDirectories.orEmpty(),
+            onDismiss = { showScanDirectoriesDialog = false },
+            onAddDirectory = {
+                showScanDirectoriesDialog = false
+                try {
+                    getDirectoryPermissionLauncher.launch(null)
+                } catch (_: ActivityNotFoundException) {
+                    ToastUtil.show(R.string.no_file_manager_found)
+                }
+            },
         )
     }
 

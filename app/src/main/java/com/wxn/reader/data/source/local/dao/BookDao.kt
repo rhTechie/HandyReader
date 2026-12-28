@@ -85,8 +85,14 @@ interface BookDao {
     @Query("SELECT * FROM books WHERE deleted = 1 AND importStatus = 0")
     fun getDeletedBooks(): Flow<List<BookEntity>>
 
-    @Query("SELECT uri FROM books")
+    @Query("SELECT uri FROM books WHERE importStatus = 0 OR deleted = 1 OR source = 'deduped'")
     suspend fun getAllBookUris(): List<String>
+
+    @Query("SELECT id FROM books WHERE deleted = 0 AND importStatus = 0")
+    suspend fun getVisibleBookIds(): List<Long>
+
+    @Query("SELECT uri FROM books WHERE deleted = 0 AND importStatus = 0")
+    suspend fun getVisibleBookUris(): List<String>
 
     @Query("SELECT * FROM books WHERE uri = :uri")
     fun getBookByUri(uri: String): BookEntity?
@@ -574,6 +580,9 @@ interface BookDao {
         WHERE id = :bookId
     """)
     suspend fun refreshBookFileFields(bookId: Long, uri: String, documentId: String?, coverPath: String?)
+
+    @Query("UPDATE books SET uri = :uri, source = 'scan' WHERE id = :bookId")
+    suspend fun updateScannedBookUri(bookId: Long, uri: String)
 
     /**
      * ★ 重导入时重置阅读进度（全新导入语义）：进度/位置/状态/时间全部归零。

@@ -4,6 +4,7 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -16,7 +17,6 @@ import com.wxn.reader.presentation.home.HomeScreen
 import com.wxn.reader.presentation.mainReader.MainReadScreen
 import com.wxn.reader.presentation.notes.NotesScreenV2
 import com.wxn.reader.presentation.pdfReader.PdfReaderScreen
-import com.wxn.reader.presentation.settings.components.DeletedBooksScreen
 import com.wxn.reader.presentation.settings.components.DownloadHistoryScreen
 import com.wxn.reader.presentation.settings.components.FeedbackScreen
 import com.wxn.reader.presentation.settings.components.GeneralSettings
@@ -87,10 +87,9 @@ fun SetupNavGraph(startDestination: String) {
         ) {
             ShelvesScreen()
         }
-        composable(
-            route = Screens.DeletedBooksScreen.route,
-        ) {
-            DeletedBooksScreen()
+        // Redirect a navigation stack saved on the old deleted-books page after an upgrade.
+        composable(route = "deleted_books_screen") {
+            LaunchedEffect(navController) { navigateToHome(navController) }
         }
 
         composable(

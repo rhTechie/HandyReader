@@ -76,12 +76,6 @@ fun HomeMinePanel(innerPadding: PaddingValues, viewModel: HomeViewModel) {
                 }
             }
 
-//                item {
-//                    SetListItem(isDarkTheme, stringResource(R.string.deleted_books),Icons.Outlined.DeleteOutline,) {
-//                        navController.navigate(Screens.DeletedBooksScreen.route)
-//                    }
-//                }
-
             item {
 
                 Row(

@@ -197,6 +197,12 @@ class AppPreferencesUtil @Inject constructor(context: Context) {
         }
     }
 
+    suspend fun addScanDirectory(uri: String) {
+        dataStore.edit { preferences ->
+            preferences[SCAN_DIRECTORY] = preferences[SCAN_DIRECTORY].orEmpty() + uri
+        }
+    }
+
     // 阅读页等调用方可能持有旧的偏好快照，书架选择只在这里单独写入。
     suspend fun updateLastOpenShelf(id: Long?) {
         dataStore.edit { preferences ->

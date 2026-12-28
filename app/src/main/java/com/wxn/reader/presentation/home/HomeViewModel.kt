@@ -2,6 +2,7 @@ package com.wxn.reader.presentation.home
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.provider.DocumentsContract
 import androidx.compose.runtime.mutableStateOf
 import androidx.documentfile.provider.DocumentFile
@@ -18,6 +19,7 @@ import com.wxn.reader.data.dto.ReadingStatus
 import com.wxn.reader.data.model.SortOption
 import com.wxn.reader.data.model.SortOrder
 import com.wxn.reader.data.source.local.AppPreferencesUtil
+import com.wxn.reader.data.source.local.dao.BookDao
 import com.wxn.reader.data.source.local.dao.DeletedBookDao
 import com.wxn.reader.domain.model.Shelf
 import com.wxn.reader.domain.repository.BooksRepository
@@ -37,9 +39,13 @@ import com.wxn.reader.domain.use_case.shelves.RemoveShelfUseCase
 import com.wxn.reader.domain.use_case.shelves.UpdateShelfUseCase
 import com.wxn.reader.navigation.buildReaderRoute
 import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarVisuals
 import com.wxn.reader.presentation.home.states.ImportProgressState
+import com.wxn.reader.presentation.home.states.ImportSummary
+import com.wxn.reader.presentation.home.states.StorageDiscoveryState
 import com.wxn.reader.ui.theme.stringResource
 import com.wxn.reader.util.DocumentUtil
+import com.wxn.reader.util.SharedStorageBookScanner
 import com.wxn.reader.util.FileAccessValidator
 import com.wxn.reader.util.UriResolutionResult
 import com.wxn.base.util.launchIO
@@ -50,14 +56,14 @@ import com.google.firebase.analytics.FirebaseAnalytics
 import android.os.Bundle
 import com.wxn.base.util.supportedExtensions
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.yield
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,13 +74,12 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.currentCoroutineContext
 import javax.inject.Inject
 import androidx.core.net.toUri
 import com.wxn.reader.data.model.ThemePreferences
 import com.wxn.reader.data.source.local.GuidePrefUtil
 import com.wxn.reader.data.source.local.ThemePreferencesUtil
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.CancellationException
 import android.database.sqlite.SQLiteFullException
 import android.net.Uri
@@ -102,6 +107,7 @@ class HomeViewModel
     private val fileParser: FileParser,
     private val permissionRepository: PermissionRepository,
     private val deletedBookDao: DeletedBookDao,
+    private val bookDao: BookDao,
     private val externalIntentBridge: com.wxn.reader.data.source.local.ExternalIntentBridge,
     private val externalFileResolver: com.wxn.reader.util.ExternalFileResolver,
     private val reviewPromptManager: com.wxn.reader.domain.ReviewPromptManager,
@@ -150,17 +156,25 @@ class HomeViewModel
 
     private @Volatile var hasOpenedLastBook: Boolean = false
 
-    private var refreshJob: Job? = null
-    private var silentScanJob: Job? = null
-    private val _isSilentScanning = MutableStateFlow(false)
+    private val bookImportMutex = Mutex()
+    private val _isScanningLibrary = MutableStateFlow(false)
+    val isScanningLibrary = _isScanningLibrary.asStateFlow()
+
+    private var storageDiscoveryJob: Job? = null
+    private val _storageDiscovery = MutableStateFlow<StorageDiscoveryState>(StorageDiscoveryState.Idle)
+    val storageDiscovery = _storageDiscovery.asStateFlow()
 
     private val _importProgressState = MutableStateFlow<ImportProgressState>(ImportProgressState.Idle)
     val importProgressState: StateFlow<ImportProgressState> = _importProgressState.asStateFlow()
 
-    public data class SnackbarEvent(
-        val message: String,
-        val duration: SnackbarDuration
-    )
+    class SnackbarEvent(
+        override val message: String,
+        override val duration: SnackbarDuration,
+        val dismissAfterMillis: Long? = null,
+    ) : SnackbarVisuals {
+        override val actionLabel: String? = null
+        override val withDismissAction = false
+    }
 
     private val _snackbarMessage = MutableStateFlow<SnackbarEvent?>(null)
     val snackbarMessage: StateFlow<SnackbarEvent?> = _snackbarMessage.asStateFlow()
@@ -410,7 +424,7 @@ class HomeViewModel
             val preferences = appPreferencesUtil.appPrefsFlow.first()
             coroutineScope {
                 launch { loadShelves(preferences) }
-                launch { observeBooks(preferences, silent = true) }
+                launch { bookImportMutex.withLock { scanLibrary(automatic = true) } }
                 launch { observeAppPreferences() }
                 launch {
                     viewModelScope.launch {
@@ -529,19 +543,61 @@ class HomeViewModel
     }
 
     fun refreshBooks() {
-        silentScanJob?.cancel()
-        refreshJob?.cancel()
-        refreshJob = viewModelScope.launch {
-            delay(500)
-            if (_isImportingFile.value) return@launch
-            showSnackbar(context.getString(R.string.refreshing_library))
-                _appPreferences.value = appPreferencesUtil.appPrefsFlow.first()
-            val appPref = _appPreferences.value ?: return@launch
-            val scanDirectory = appPref.scanDirectories
-            if (scanDirectory.isNotEmpty()) {
-                observeBooks(appPref)
-            } else {
-                showSnackbar(context.getString(R.string.no_directory_set_for_scanning))
+        viewModelScope.launch {
+            bookImportMutex.withLock { scanLibrary(automatic = false) }
+        }
+    }
+
+    fun scanSharedStorage() {
+        if (!SharedStorageBookScanner.hasPermission(context)) {
+            showSnackbar(context.getString(R.string.shared_storage_scan_permission_missing))
+            return
+        }
+        if (_storageDiscovery.value !is StorageDiscoveryState.Idle) return
+
+        _storageDiscovery.value = StorageDiscoveryState.Scanning
+        storageDiscoveryJob = viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val volumes = SharedStorageBookScanner.volumes(context)
+                    val scan = SharedStorageBookScanner.findBooks(volumes)
+                    val files = newBookCandidates(scan.candidates, volumes, includeRemoved = true) {
+                        Uri.fromFile(it.file)
+                    }
+                        .sortedWith(
+                            compareByDescending<SharedStorageBookScanner.Candidate> { it.modifiedAt }
+                                .thenBy { it.file.name }
+                                .thenBy { it.file.path }
+                        )
+                    StorageDiscoveryState.Results(files, scan.scannedRoots, scan.unreadableDirectories)
+                }
+                _storageDiscovery.value = result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.e(e)
+                _storageDiscovery.value = StorageDiscoveryState.Idle
+                showSnackbar(context.getString(R.string.library_discovery_failed))
+            }
+        }
+    }
+
+    fun dismissStorageDiscovery() {
+        storageDiscoveryJob?.cancel()
+        _storageDiscovery.value = StorageDiscoveryState.Idle
+    }
+
+    fun importDiscoveredBooks(selectedPaths: Set<String>) {
+        val discovery = _storageDiscovery.value as? StorageDiscoveryState.Results ?: return
+        val selected = discovery.files.filter { it.file.path in selectedPaths }
+        if (selected.isEmpty()) return
+
+        dismissStorageDiscovery()
+        viewModelScope.launch {
+            bookImportMutex.withLock {
+                runLibraryImport(automatic = false) {
+                    collectSelectedDiscoveryFiles(selected)
+                }
             }
         }
     }
@@ -553,12 +609,8 @@ class HomeViewModel
         )
     }
 
-    private fun hideSnackbar() {
-        _snackbarMessage.value = null
-    }
-
-    fun clearSnackbarMessage() {
-        _snackbarMessage.value = null
+    fun clearSnackbarMessage(event: SnackbarEvent) {
+        _snackbarMessage.compareAndSet(event, null)
     }
 
     fun dismissImportDialog() {
@@ -566,188 +618,189 @@ class HomeViewModel
             is ImportProgressState.Completed,
             is ImportProgressState.Error -> {
                 _importProgressState.value = ImportProgressState.Idle
-                _isAddingBooks.value = false
-                _isImportingFile.value = false
             }
             else -> { }
         }
     }
 
-    private fun observeBooks(preferences: AppPreferences, silent: Boolean = false) {
-        if (silent) silentScanJob?.cancel()
-        val job = viewModelScope.launch(Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
-            Logger.e(throwable)
-            if (silent) {
-                showSnackbar(
-                    stringResource(R.string.error_updateing_library, throwable.message ?: context.getString(R.string.unknown_error_occurred)),
-                    indefinite = false
-                )
-            } else {
-                _importProgressState.value =
-                    ImportProgressState.Error(stringResource(R.string.error_updateing_library, throwable.message ?: "Unknown error occurred"))
+    private suspend fun scanLibrary(automatic: Boolean) {
+        val directories = appPreferencesUtil.appPrefsFlow.first().scanDirectories
+        if (directories.isEmpty()) {
+            if (!automatic) showSnackbar(context.getString(R.string.library_scan_no_sources))
+            return
+        }
+        runLibraryImport(automatic) { collectDirectoryBooks(directories) }
+    }
+
+    private data class ImportQueue(
+        val files: List<BookToImport>,
+        val unsupported: Int = 0,
+        val unavailableDirectories: Int = 0,
+        val duplicates: Int = 0,
+    )
+
+    private data class BookToImport(val file: DocumentFile, val restoreId: Long? = null)
+
+    private suspend fun runLibraryImport(
+        automatic: Boolean,
+        collectBooks: suspend () -> ImportQueue,
+    ) {
+        _isScanningLibrary.value = true
+        if (!automatic) _importProgressState.value = ImportProgressState.InProgress(0, 0)
+
+        try {
+            val result = withContext(Dispatchers.IO) { importBooks(collectBooks(), automatic) }
+            when {
+                result.isEmpty -> {
+                    _snackbarMessage.value = SnackbarEvent(
+                        message = context.getString(R.string.library_scan_no_new_books),
+                        duration = SnackbarDuration.Indefinite,
+                        dismissAfterMillis = 1_000L,
+                    )
+                }
+                automatic -> showSnackbar(result.message(context))
+                else -> _importProgressState.value = ImportProgressState.Completed(result)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.e(e)
+            val message = stringResource(
+                R.string.error_updateing_library,
+                e.message ?: context.getString(R.string.unknown_error_occurred)
+            )
+            if (automatic) showSnackbar(message)
+            else _importProgressState.value = ImportProgressState.Error(message)
+        } finally {
+            _isScanningLibrary.value = false
+            if (!automatic) {
                 _isAddingBooks.value = false
-                _isImportingFile.value = false
-            }
-        }) {
-            if (silent) {
-                if (_isSilentScanning.value) {
-                    Logger.d("HomeViewModel::observeBooks skipped: silent scan in progress")
-                    return@launch
-                }
-                _isSilentScanning.value = true
-            } else {
-                if (_isImportingFile.value) {
-                    Logger.d("HomeViewModel::observeBooks skipped: import in progress")
-                    return@launch
-                }
-                _isImportingFile.value = true
-                hideSnackbar()
-                _importProgressState.value = ImportProgressState.InProgress(0, 0)
-            }
-            val start = System.currentTimeMillis()
-            try {
-                val existingUris = getBookUrisUseCase().toSet()
-                val deletedDocIds = deletedBookDao.getAllDocumentIds().toSet()
-                val step1 = System.currentTimeMillis()
-                Logger.d("HomeViewModel::observeBooks::step1=${step1 - start}")
-
-                val documentFiles = mutableListOf<DocumentFile>()
-                preferences.scanDirectories.forEach { directoryPath ->
-                    Logger.d("HomeViewModel::observeBooks::directoryPath=$directoryPath")
-                    val filesInDirectory = DocumentUtil.getFilesFromDirectory(context, directoryPath.toUri())
-                    Logger.d("HomeViewModel::observeBooks::filesInDirectory=${filesInDirectory.size}")
-                    documentFiles.addAll(filesInDirectory)
-                }
-                val step2 = System.currentTimeMillis()
-                Logger.d("HomeViewModel::observeBooks::step2=${step2 - step1}")
-                val uniqueFiles = documentFiles.distinctBy { it.uri.toString() }
-
-                val newBooks = uniqueFiles.filter { documentFile ->
-                    val uri = documentFile.uri
-                    val bookUriString = uri.toString()
-                    if (existingUris.contains(bookUriString)) return@filter false
-
-                    if (deletedDocIds.isNotEmpty()) {
-                        val docId = extractDocumentIdSafely(uri)
-                        if (docId != null && deletedDocIds.contains(docId)) return@filter false
-                    }
-
-                    true
-                }
-
-                Logger.d("HomeViewModel::observeBooks::newBooks.size=${newBooks.size}")
-                if (newBooks.isNotEmpty()) {
-                    if (!silent) {
-                        _isAddingBooks.value = true
-                        _importProgressState.value = ImportProgressState.InProgress(0, newBooks.size)
-                    }
-
-                    val hasSpace = BookCacheManager.getInstance()
-                        ?.hasAvailableSpace() ?: true
-                    if (!hasSpace) {
-                        if (silent) {
-                            showSnackbar(stringResource(R.string.import_error_no_space), indefinite = true)
-                        } else {
-                            _importProgressState.value = ImportProgressState.Error(
-                                stringResource(R.string.import_error_no_space)
-                            )
-                        }
-                        return@launch
-                    }
-
-                    var hasStorageError = false
-                    val results = mutableListOf<Int>()
-                    val completedCount = AtomicInteger(0)
-                    val totalBooks = newBooks.size
-
-                    run breaking@ {
-                        newBooks.chunked(2).forEachIndexed { batchIndex, batch ->
-                            if (hasStorageError) return@breaking
-                            if (batchIndex > 0) yield()
-                            coroutineScope {
-                                val batchResults = batch.map { documentFile ->
-                                    async(Dispatchers.IO) {
-                                        try {
-                                            val result = addNewBook(documentFile)
-                                            completedCount.incrementAndGet()
-                                            result
-                                        } catch (e: Exception) {
-                                            if (e is CancellationException) throw e
-                                            Logger.w("observeBooks: parallel addNewBook failed：$e")
-                                            completedCount.incrementAndGet()
-                                            -1
-                                        }
-                                    }
-                                }.awaitAll()
-                                results.addAll(batchResults)
-
-                                if (batchResults.any { it == -3 }) {
-                                    hasStorageError = true
-                                    if (silent) {
-                                        showSnackbar(stringResource(R.string.import_error_no_space), indefinite = true)
-                                    } else {
-                                        _importProgressState.value = ImportProgressState.Error(
-                                            stringResource(R.string.import_error_no_space)
-                                        )
-                                    }
-                                } else {
-                                    if (!silent) {
-                                        _importProgressState.value = ImportProgressState.InProgress(
-                                            completedCount.get(), totalBooks
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (!hasStorageError) {
-                        val successCount = results.count { it > 0 }
-                        val duplicateCount = results.count { it == -2 }
-                        val failCount = results.count { it == -1 }
-                        if (silent) {
-                            if (successCount > 0) {
-                                showSnackbar(
-                                    stringResource(R.string.new_books_imported, successCount),
-                                    indefinite = false
-                                )
-                            }
-                        } else {
-                            _importProgressState.value = ImportProgressState.Completed(
-                                successCount, duplicateCount, failCount
-                            )
-                        }
-                    }
-                    if (!silent) _isAddingBooks.value = false
-                } else {
-                    if (!silent) _importProgressState.value = ImportProgressState.Idle
-                }
-
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (silent) {
-                    showSnackbar(
-                        stringResource(R.string.error_updateing_library, e.message ?: context.getString(R.string.unknown_error_occurred)),
-                        indefinite = false
-                    )
-                } else {
-                    _importProgressState.value = ImportProgressState.Error(
-                        stringResource(R.string.error_updateing_library, e.message ?: "Unknown error occurred")
-                    )
-                }
-                Logger.e("HomeViewModel::Error observing books:${e.message}")
-            } finally {
-                if (silent) {
-                    _isSilentScanning.value = false
-                } else {
-                    _isAddingBooks.value = false
-                    _isImportingFile.value = false
+                if (_importProgressState.value is ImportProgressState.InProgress) {
+                    _importProgressState.value = ImportProgressState.Idle
                 }
             }
         }
-        if (silent) {
-            silentScanJob = job
+    }
+
+    private suspend fun collectDirectoryBooks(directories: Set<String>): ImportQueue {
+        val volumes = SharedStorageBookScanner.volumes(context)
+        var unavailableDirectories = 0
+        val files = buildList {
+            for (directory in directories) {
+                try {
+                    addAll(DocumentUtil.getFilesFromDirectory(context, directory.toUri()))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logger.e(e)
+                    unavailableDirectories++
+                }
+            }
         }
+        val formats = supportedExtensions().toSet()
+        val uniqueFiles = files.distinctBy { scanFileKey(it.uri, volumes) }
+        val (supported, unsupported) = uniqueFiles.partition {
+            it.name?.substringAfterLast('.', "")?.lowercase()?.trim() in formats
+        }
+        return ImportQueue(
+            files = newBookCandidates(supported, volumes) { it.uri }.map { BookToImport(it) },
+            unsupported = unsupported.size,
+            unavailableDirectories = unavailableDirectories,
+        )
+    }
+
+    private suspend fun collectSelectedDiscoveryFiles(
+        selected: List<SharedStorageBookScanner.Candidate>,
+    ): ImportQueue {
+        val volumes = SharedStorageBookScanner.volumes(context)
+        val candidates = newBookCandidates(selected, volumes, includeRemoved = true) {
+            Uri.fromFile(it.file)
+        }
+        val removedBooks = bookDao.getDeletedBooks().first().sortedBy { it.id }
+            .associateBy { scanFileKey(it.uri.toUri(), volumes) }
+        return ImportQueue(
+            files = candidates.map { candidate ->
+                val document = DocumentFile.fromFile(candidate.file)
+                val removed = removedBooks[scanFileKey(document.uri, volumes)]
+                BookToImport(document, restoreId = removed?.id)
+            },
+            duplicates = selected.size - candidates.size,
+        )
+    }
+
+    private fun scanFileKey(uri: Uri, volumes: List<SharedStorageBookScanner.Volume>): Pair<String?, String> {
+        val storageId = SharedStorageBookScanner.documentId(uri, volumes)
+        return if (storageId != null) "local-storage" to storageId
+        else uri.authority to (extractDocumentIdSafely(uri) ?: uri.toString())
+    }
+
+    private suspend fun <T> newBookCandidates(
+        candidates: List<T>,
+        volumes: List<SharedStorageBookScanner.Volume>,
+        includeRemoved: Boolean = false,
+        uriOf: (T) -> Uri,
+    ): List<T> {
+        if (candidates.isEmpty()) return emptyList()
+        val knownUris = if (includeRemoved) bookDao.getVisibleBookUris() else getBookUrisUseCase()
+        val knownFiles = knownUris.mapTo(mutableSetOf()) { scanFileKey(it.toUri(), volumes) }
+        val deletedDocIds = if (includeRemoved) emptySet() else deletedBookDao.getAllDocumentIds().toSet()
+        val coroutine = currentCoroutineContext()
+        return candidates.filter { item ->
+            coroutine.ensureActive()
+            val uri = uriOf(item)
+            val key = scanFileKey(uri, volumes)
+            val documentId = extractDocumentIdSafely(uri)
+            (key.first != "local-storage" || key.second !in deletedDocIds) &&
+                (documentId == null || documentId !in deletedDocIds) &&
+                knownFiles.add(key)
+        }
+    }
+
+    private suspend fun importBooks(queue: ImportQueue, automatic: Boolean): ImportSummary {
+        if (queue.files.isEmpty()) return ImportSummary(
+            duplicates = queue.duplicates,
+            unsupported = queue.unsupported,
+            unavailableDirectories = queue.unavailableDirectories,
+        )
+
+        var added = 0
+        var restored = 0
+        var duplicates = queue.duplicates
+        var failures = 0
+        var storageFull = false
+        val hasCacheSpace = BookCacheManager.getInstance()?.hasAvailableSpace() != false
+        val existingBookIds = bookDao.getVisibleBookIds().toSet()
+        if (!automatic) {
+            _isAddingBooks.value = true
+            _importProgressState.value = ImportProgressState.InProgress(0, queue.files.size)
+        }
+        for ((index, item) in queue.files.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val result = when {
+                item.restoreId != null -> restoreDiscoveredBook(item.file, item.restoreId)
+                hasCacheSpace && !storageFull -> addNewBook(item.file, existingBookIds = existingBookIds)
+                else -> BookImportResult.StorageFull
+            }
+            when (result) {
+                BookImportResult.Added -> added++
+                BookImportResult.Restored -> restored++
+                BookImportResult.Duplicate -> duplicates++
+                BookImportResult.Failed -> failures++
+                BookImportResult.StorageFull -> storageFull = true
+            }
+            if (!automatic) {
+                _importProgressState.value = ImportProgressState.InProgress(index + 1, queue.files.size)
+            }
+        }
+        return ImportSummary(
+            success = added,
+            duplicates = duplicates,
+            failures = failures,
+            unsupported = queue.unsupported,
+            unavailableDirectories = queue.unavailableDirectories,
+            storageFull = storageFull,
+            restored = restored,
+        )
     }
 
     fun updateAppPreferences(newPreferences: AppPreferences) {
@@ -897,96 +950,76 @@ class HomeViewModel
         } catch (e: Exception) { null }
     }
 
+    private enum class BookImportResult { Added, Restored, Duplicate, Failed, StorageFull }
+
+    private suspend fun restoreDiscoveredBook(document: DocumentFile, bookId: Long): BookImportResult {
+        return try {
+            val previous = bookDao.getBookById(bookId) ?: return BookImportResult.Failed
+            if (!previous.deleted) return BookImportResult.Duplicate
+            if (!document.canRead()) return BookImportResult.Failed
+            val hash = previous.contentHash
+            if (!hash.isNullOrBlank() && booksRepository.hasActiveBookWithHash(hash)) {
+                return BookImportResult.Duplicate
+            }
+            val originalAccessible = FileAccessValidator.check(context, previous.uri, previous.source) ==
+                FileAccessValidator.Result.ACCESSIBLE
+            val scannedUri = if (originalAccessible) null else document.uri.toString()
+            deleteBookUseCase.restore(bookId, scannedFileUri = scannedUri)
+            BookImportResult.Restored
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SQLiteFullException) {
+            Logger.e(e)
+            BookImportResult.StorageFull
+        } catch (e: Exception) {
+            Logger.e(e)
+            BookImportResult.Failed
+        }
+    }
+
     private suspend fun addNewBook(
         documentFile: DocumentFile,
         source: String = "scan",
-        documentId: String? = null
-    ): Int {
-        var ret = 0
-        withContext(Dispatchers.IO) {
-            try {
-                val docId = documentId ?: extractDocumentIdSafely(documentFile.uri)
-                val cachedFile = CachedFileCompat.fromUri(context,
-                    documentFile.uri, CachedFileCompat.build(
-                        name = documentFile.name,
-                        path = documentFile.uri.path,
-                        isDirectory = false
-                    ))
-                val book = fileParser.parse(cachedFile)
-                if (book != null) {
-                    val existingUri = documentFile.uri.toString()
-                    val existingBook = booksRepository.getBookByUri(existingUri)
-                    if (existingBook != null && !existingBook.deleted) {
-                        ret = -2
-                    } else if (!book.contentHash.isNullOrBlank() &&
-                        booksRepository.hasActiveBookWithHash(book.contentHash!!)
-                    ) {
-                        // ★ 扫描入口 hash 预查(方案 A 双保险之一):命中重复直接跳过 insert
-                        // book.contentHash 由 FileParserImpl 解析时与 CRC 合并算填,
-                        // 见 docs/plans/2026-07-07-扫描导入同书去重.md §4.1
-                        ret = -2
-                    } else {
-                        retry {
-                            insertBookUseCase(book.copy(importStatus = 0, source = source, documentId = docId))
-                        }
-                        ret = 1
-                    }
-                } else {
-                    if (source == "import") {
-                        ret = -1
-                    } else {
-                        Logger.e("HomeViewModel::Error add book: ${documentFile.name}")
-                        val extension = documentFile.name?.substringAfterLast(".", "") ?: ""
-                        val failedBook = Book(
-                            title = documentFile.name ?: "Unknown",
-                            filePath = documentFile.uri.toString(),
-                            author = "",
-                            description = null,
-                            coverImage = null,
-                            scrollIndex = 0,
-                            scrollOffset = 0,
-                            progress = 0f,
-                            lastOpened = null,
-                            category = null,
-                            fileType = if (extension.isNotEmpty()) extension else FileType.UNKNOWN.typeName(),
-                            publishDate = null,
-                            publisher = null,
-                            language = null,
-                            numberOfPages = null,
-                            wordCount = 0,
-                            locator = "",
-                            deleted = false,
-                            rating = 0f,
-                            isFavorite = false,
-                            readingStatus = 0,
-                            readingTime = 0,
-                            startReadingDate = null,
-                            endReadingDate = null,
-                            review = null,
-                            duration = null,
-                            narrator = null,
-                            crc = 0,
-                            cachedDir = null,
-                            importStatus = -1,
-                            source = source,
-                            documentId = docId
-                        )
-                        try {
-                            insertBookUseCase(failedBook)
-                        } catch (e: Exception) {
-                            Logger.e("HomeViewModel::Error saving failed book: ${e.message}")
-                        }
-                    }
-                }
-            } catch (e: SQLiteFullException) {
-                Logger.e("HomeViewModel::Database full: ${documentFile.name}")
-                ret = -3
-            } catch (e: Exception) {
-                Logger.e("HomeViewModel::Error adding book: ${documentFile.name}, ${e.message}")
-                throw e
+        documentId: String? = null,
+        existingBookIds: Set<Long> = emptySet(),
+    ): BookImportResult = withContext(Dispatchers.IO) {
+        try {
+            val uri = documentFile.uri
+            val existing = booksRepository.getBookByUri(uri.toString())
+            if (existing != null && !existing.deleted && existing.importStatus == 0) {
+                return@withContext BookImportResult.Duplicate
             }
+            val cachedFile = CachedFileCompat.fromUri(
+                context,
+                uri,
+                CachedFileCompat.build(name = documentFile.name, path = uri.path, isDirectory = false)
+            )
+            val book = fileParser.parse(cachedFile) ?: return@withContext BookImportResult.Failed
+            val hash = book.contentHash
+            if (!hash.isNullOrBlank() && booksRepository.hasActiveBookWithHash(hash)) {
+                return@withContext BookImportResult.Duplicate
+            }
+
+            val docId = documentId ?: extractDocumentIdSafely(uri)
+            val id = retry {
+                insertBookUseCase(book.copy(importStatus = 0, source = source, documentId = docId))
+            }
+            val stored = booksRepository.getBookById(id) ?: return@withContext BookImportResult.Failed
+            when {
+                id in existingBookIds || stored.source == "deduped" || stored.filePath != uri.toString() ->
+                    BookImportResult.Duplicate
+                stored.deleted || stored.importStatus != 0 -> BookImportResult.Failed
+                else -> BookImportResult.Added
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SQLiteFullException) {
+            Logger.e(e)
+            BookImportResult.StorageFull
+        } catch (e: Exception) {
+            Logger.e(e)
+            BookImportResult.Failed
         }
-        return ret
     }
 
     fun updateLastOpened(bookId: Long) {
@@ -1122,38 +1155,39 @@ class HomeViewModel
 
     fun addScanDirectory(uri: Uri) {
         viewModelScope.launch {
-            val appPref = _appPreferences.value
-            val currentDirectories = appPref?.scanDirectories ?: return@launch
-            val directory = uri.toString()
-            permissionRepository.grantPersistableUriPermission(uri)
-            if (!currentDirectories.contains(directory)) {
-                val updatedDirectories = currentDirectories + directory
-                Logger.d("SettingsViewModel:addScanDirectory:the Settings viewModel")
-                val newPrefs = appPref.copy(scanDirectories = updatedDirectories)
-                appPreferencesUtil.updateAppPreferences(newPrefs)
-                _appPreferences.value = newPrefs
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                appPreferencesUtil.addScanDirectory(uri.toString())
                 refreshBooks()
+            } catch (e: SecurityException) {
+                Logger.e(e)
+                showSnackbar(context.getString(R.string.library_scan_sources_unavailable, 0, 1))
             }
         }
     }
 
-    fun importSingleFile(uri: Uri) {
+    private fun launchBookImport(block: suspend () -> Unit) {
         viewModelScope.launch {
-            silentScanJob?.cancel()
             if (_isImportingFile.value) return@launch
+            bookImportMutex.withLock { block() }
+        }
+    }
+
+    fun importSingleFile(uri: Uri) {
+        launchBookImport {
             _isImportingFile.value = true
             try {
                 val documentFile = DocumentFile.fromSingleUri(context, uri)
                 if (documentFile == null || !documentFile.exists()) {
                     showSnackbar(stringResource(R.string.import_file_failed, ""))
                     _isImportingFile.value = false
-                    return@launch
+                    return@launchBookImport
                 }
                 val extension = documentFile.name?.substringAfterLast(".", "")?.lowercase() ?: ""
                 if (extension !in supportedExtensions()) {
                     showSnackbar(stringResource(R.string.import_file_unsupported_format))
                     _isImportingFile.value = false
-                    return@launch
+                    return@launchBookImport
                 }
 
                 permissionRepository.grantPersistableUriPermission(uri)
@@ -1171,9 +1205,11 @@ class HomeViewModel
                 _isImportingFile.value = false
 
                 when (result) {
-                    1 -> showSnackbar(stringResource(R.string.import_file_success, documentFile.name ?: ""))
-                    -2 -> showSnackbar(stringResource(R.string.import_file_already_exists))
-                    else -> showSnackbar(stringResource(R.string.import_file_failed, documentFile.name ?: ""))
+                    BookImportResult.Added -> showSnackbar(stringResource(R.string.import_file_success, documentFile.name ?: ""))
+                    BookImportResult.Restored -> showSnackbar(stringResource(R.string.books_restored_successfully))
+                    BookImportResult.Duplicate -> showSnackbar(stringResource(R.string.import_file_already_exists))
+                    BookImportResult.StorageFull -> showSnackbar(stringResource(R.string.import_error_no_space))
+                    BookImportResult.Failed -> showSnackbar(stringResource(R.string.import_file_failed, documentFile.name ?: ""))
                 }
             } catch (e: Exception) {
                 _isAddingBooks.value = false
@@ -1212,9 +1248,7 @@ class HomeViewModel
     }
 
     fun handleExternalFile(uri: Uri) {
-        viewModelScope.launch {
-            if (_isImportingFile.value) return@launch
-            silentScanJob?.cancel()
+        launchBookImport {
             _isImportingFile.value = true
             _isAddingBooks.value = true
             try {
@@ -1416,7 +1450,7 @@ class HomeViewModel
         _reselectInProgress.value = false
     }
 
-    /** ★ 从书库移除文件不可访问的书籍（软删除，可在回收站恢复）。 */
+    /** 从书库软删除文件不可访问的书籍。 */
     fun removeFileMissingBook(bookId: Long) {
         viewModelScope.launchIO {
             _fileMissingDeleteInProgress.value = true

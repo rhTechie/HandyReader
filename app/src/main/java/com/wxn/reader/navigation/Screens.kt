@@ -44,7 +44,6 @@ sealed class Screens(val route: String) {
     data object BookDetailsScreen: Screens("book_details_screen")
     data object GeneralSettingsScreen: Screens("general_settings")
     data object ThemeScreen: Screens("theme_screen")
-    data object DeletedBooksScreen: Screens("deleted_books_screen")
     data object ShelvesScreen: Screens("shelves_screen")
     data object AboutAppScreen: Screens("about_app_screen")
 

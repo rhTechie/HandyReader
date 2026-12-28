@@ -28,6 +28,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FloatingActionButton
@@ -49,7 +51,8 @@ fun HomeFloatingActionButton(
     isExpanded: Boolean,
     onExpandChange: (Boolean) -> Unit,
     onImportFileClick: () -> Unit,
-    onAddScanDirClick: () -> Unit,
+    onScanDirectoriesClick: () -> Unit,
+    onScanSharedStorageClick: () -> Unit,
     onOpdsClick: () -> Unit,
     showHighlight: Boolean = false,
     modifier: Modifier = Modifier,
@@ -93,26 +96,47 @@ fun HomeFloatingActionButton(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    val scanSharedStorage = {
+                        onExpandChange(false)
+                        onScanSharedStorageClick()
+                    }
+                    FilledTonalButton(
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = scanSharedStorage,
+                    ) {
+                        Text(stringResource(R.string.scan_shared_storage))
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    SmallFloatingActionButton(onClick = scanSharedStorage) {
+                        Icon(
+                            Icons.Outlined.FolderOpen,
+                            contentDescription = stringResource(R.string.scan_shared_storage)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     FilledTonalButton(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                         shape = RoundedCornerShape(12.dp),
                         onClick = {
                             onExpandChange(false)
-                            onAddScanDirClick()
+                            onScanDirectoriesClick()
                         },
                     ) {
-                        Text(stringResource(R.string.add_scan_directory))
+                        Text(stringResource(R.string.scan_directories))
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     SmallFloatingActionButton(
                         onClick = {
                             onExpandChange(false)
-                            onAddScanDirClick()
+                            onScanDirectoriesClick()
                         },
                     ) {
                         Icon(
-                            Icons.Default.Add,
-                            contentDescription = stringResource(R.string.content_desc_add_scan_dir)
+                            Icons.Outlined.Folder,
+                            contentDescription = stringResource(R.string.scan_directories)
                         )
                     }
                 }

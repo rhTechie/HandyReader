@@ -42,7 +42,6 @@ interface BooksRepository {
     fun getRecentlyAddedBooks(limit: Int): Flow<List<Book>>
     fun getFavoriteBooks(limit: Int): Flow<List<Book>>
 
-    fun getDeletedBooks(): Flow<List<Book>>
     suspend fun getAllBookUris(): List<String>
     suspend fun getBookById(bookId: Long): Book?
     suspend fun getBookByUri(uri: String): Book?

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.outlined.Delete
@@ -89,6 +90,7 @@ fun CustomTopAppBar(
     toggleSortFilterModal: () -> Unit,
     totalBooks: Int,
     currentShelfBookCount: Int,
+    isScanningLibrary: Boolean,
     toggleSearchMode: () -> Unit,
 ) {
     var dropdownMenuExpanded by remember { mutableStateOf(false) }
@@ -161,6 +163,15 @@ fun CustomTopAppBar(
                         )
                     }
                 } else {
+                    IconButton(
+                        enabled = !isScanningLibrary,
+                        onClick = { viewModel.refreshBooks() }
+                    ) {
+                        Icon(
+                            Icons.Filled.Refresh,
+                            contentDescription = stringResource(R.string.content_desc_refresh_library)
+                        )
+                    }
                     IconButton(
     //                    enabled = !isAddingBook,
                         onClick = {

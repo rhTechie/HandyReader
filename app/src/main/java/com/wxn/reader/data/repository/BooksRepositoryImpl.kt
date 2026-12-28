@@ -120,14 +120,6 @@ class BooksRepositoryImpl @Inject constructor(
         )
     }
 
-    override fun getDeletedBooks(): Flow<List<Book>> {
-        return bookDao.getDeletedBooks().map { entities ->
-            entities.map { entity ->
-                bookMapper.toBook(entity)
-            }
-        }
-    }
-
     override fun getBookByIdFlow(bookId: Long): Flow<Book?> {
         return bookDao.getBookByIdFlow(bookId).map { entity ->
             entity?.let { bookMapper.toBook(it) }
@@ -174,20 +166,15 @@ class BooksRepositoryImpl @Inject constructor(
             if (entity.documentId != null) {
                 val existingByDocId = bookDao.getBookByDocumentId(entity.documentId)
                 if (existingByDocId != null) {
-                    if (existingByDocId.deleted) {
-                        return@withLock reuseSoftDeletedBook(existingByDocId.id, entity)
-                    }
-                    return@withLock existingByDocId.id
+                    return@withLock reuseExistingBook(existingByDocId, entity)
                 }
 
                 val matchedLegacy = matchLegacyBookByDocId(entity.documentId, bookDao)
                 if (matchedLegacy != null) {
-                    if (matchedLegacy.deleted) {
-                        // reuseSoftDeletedBook 内的 refreshBookFileFields 会设 documentId，无需先 updateDocumentId
-                        return@withLock reuseSoftDeletedBook(matchedLegacy.id, entity)
+                    if (!matchedLegacy.deleted && matchedLegacy.importStatus == 0) {
+                        bookDao.updateDocumentId(matchedLegacy.id, entity.documentId)
                     }
-                    bookDao.updateDocumentId(matchedLegacy.id, entity.documentId)
-                    return@withLock matchedLegacy.id
+                    return@withLock reuseExistingBook(matchedLegacy, entity)
                 }
             }
 
@@ -226,14 +213,19 @@ class BooksRepositoryImpl @Inject constructor(
 
             val existing = bookDao.getBookByUri(entity.uri)
             if (existing != null) {
-                if (existing.deleted) {
-                    return@withLock reuseSoftDeletedBook(existing.id, entity)
-                }
-                existing.id
+                reuseExistingBook(existing, entity)
             } else {
                 bookDao.insertBook(entity)
             }
         }
+    }
+
+    private suspend fun reuseExistingBook(existing: BookEntity, incoming: BookEntity): Long {
+        if (existing.deleted) return reuseSoftDeletedBook(existing.id, incoming)
+        if (existing.source == "scan" && existing.importStatus == -1 && incoming.importStatus == 0) {
+            bookDao.update(incoming.copy(id = existing.id))
+        }
+        return existing.id
     }
 
     override suspend fun getBookByCrc(crc: Int): Book? = withContext(Dispatchers.IO) {
